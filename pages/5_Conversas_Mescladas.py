@@ -15,6 +15,7 @@ from requests import RequestException
 from streamlit.errors import StreamlitSecretNotFoundError
 
 from relatorio_mesclagens import build_report
+from utils import check_password, logout_button
 
 load_dotenv()
 
@@ -288,6 +289,10 @@ def donut_chart(data, label_field, title):
 
 
 st.set_page_config(page_title="Relatório de Mesclagens", layout="wide")
+
+# Bloqueio de senha, igual às outras páginas
+if not check_password():
+    st.stop()
 st.title("Dashboard de mesclagens do Intercom")
 
 with st.sidebar:
@@ -305,6 +310,7 @@ with st.sidebar:
     )
     update_report = st.button("Atualizar relatório", type="primary")
     force_refresh = st.button("Consultar novamente na fonte")
+    logout_button()
     st.caption(
         "O mesmo período é reutilizado durante esta sessão. Use a consulta "
         "forçada para buscar dados novos."
