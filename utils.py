@@ -4,6 +4,22 @@ import time
 import pymongo
 import datetime
 import extra_streamlit_components as stx
+from zoneinfo import ZoneInfo
+
+# Fuso oficial dos relatórios. O servidor do Streamlit Cloud roda em UTC,
+# então toda conversão de data precisa passar por aqui.
+FUSO_BR = ZoneInfo("America/Sao_Paulo")
+
+def periodo_em_timestamps(data_inicio, data_fim):
+    """Converte as datas escolhidas na tela em timestamps do dia inteiro no horário de Brasília
+    (00:00:00 do início até 23:59:59 do fim)."""
+    inicio = datetime.datetime.combine(data_inicio, datetime.time.min, FUSO_BR)
+    fim_exclusivo = datetime.datetime.combine(data_fim + datetime.timedelta(days=1), datetime.time.min, FUSO_BR)
+    return int(inicio.timestamp()), int(fim_exclusivo.timestamp()) - 1
+
+def hoje_br():
+    """Data de hoje no horário de Brasília (no servidor, depois das 21h já seria amanhã)."""
+    return datetime.datetime.now(FUSO_BR).date()
 
 def get_cookie_manager():
     return stx.CookieManager(key="auth_cookie_manager")
@@ -208,3 +224,4 @@ def carregar_tickets_mongo(termo_busca=None):
     
     cursor = collection.find(filtro, {"_id": 0}).sort("updated_at", -1).limit(1000)
     return list(cursor)
+
