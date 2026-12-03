@@ -4,7 +4,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 from datetime import datetime, timezone, timedelta
 import io
-from utils import check_password, make_api_request, periodo_em_timestamps, hoje_br
+from utils import check_password, periodo_em_timestamps, hoje_br, get_agentes_telefonia, get_admins_map
 
 st.set_page_config(page_title="Relatório de Telefonia", page_icon="📞", layout="wide")
 
@@ -16,14 +16,8 @@ st.markdown("Acompanhe o volume de ligações recebidas, ativas e tempo de conve
 
 FUSO_BR = timezone(timedelta(hours=-3))
 
-AGENTS_MAP = {
-    "rhayslla.junca@produttivo.com.br": "5281911",
-    "aline.souza@produttivo.com.br": "5717251",
-    "heloisa.atm.slv@produttivo.com.br": "7455039",
-    "danielle.ghesini@produttivo.com.br": "7628368",
-    "jenyffer.souza@produttivo.com.br": "8115775",
-    "jessica.zaruvne@produttivo.com.br": "11020708"
-}
+# Lista única da equipe (utils.py ou Secrets)
+AGENTS_MAP = get_agentes_telefonia()
 
 def formatar_segundos(segundos):
     if pd.isna(segundos) or segundos == 0:
@@ -36,16 +30,6 @@ def formatar_segundos(segundos):
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
-
-@st.cache_data(ttl=300, show_spinner=False)
-def get_admin_details():
-    url = "https://api.intercom.io/admins" 
-    data = make_api_request("GET", url)
-    dados = {}
-    if data:
-        for admin in data.get('admins', []):
-            dados[str(admin['id'])] = admin['name']
-    return dados
 
 @st.cache_data(ttl=300, show_spinner=False)
 def buscar_dados_aircall_detalhados(ts_inicio, ts_fim):
@@ -192,7 +176,7 @@ if gerar_relatorio:
     
     with st.spinner("Buscando histórico, durações e analisando direções..."):
         stats_aircall = buscar_dados_aircall_detalhados(ts_start, ts_end)
-        admins = get_admin_details()
+        admins = get_admins_map()
         
         st.session_state['dados_relatorio'] = {
             'stats_aircall': stats_aircall,
@@ -218,6 +202,9 @@ if st.session_state['dados_relatorio'] is not None:
     geral_duracao = 0
     
     for adm_id, stats in stats_aircall.items():
+        # Quem não teve nenhuma ligação no período não aparece (evita linhas zeradas)
+        if not stats["detalhes"]:
+            continue
         nome = admins.get(adm_id, f"ID {adm_id}")
         
         destinos_lista = stats["destinos"]
