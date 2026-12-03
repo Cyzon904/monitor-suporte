@@ -8,7 +8,7 @@ from io import BytesIO
 import re
 
 # Puxando as funções de segurança e botão de sair que já usamos em outros lugares
-from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br
+from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br, get_admins_map, get_emails_equipe
 
 # Configurando a carinha da página e o título que aparece na aba do navegador
 st.set_page_config(page_title="Monitoramento N2", page_icon="📟", layout="wide")
@@ -35,17 +35,11 @@ HEADERS = {
     "Intercom-Version": "2.10"
 }
 
-# Funções que buscam os dados lá no Intercom
+# Status do Intercom usados em todo o painel (uma lista só, para não divergir)
+STATUS_ATIVOS = ['Aberto', 'Em andamento', 'Em Andamento', 'Em Análise N2', 'Esperando por você']
+STATUS_CONCLUIDOS = ['Resolvido', 'Fechado', 'Concluído', 'Concluído N2']
 
-@st.cache_data(ttl=3600)
-def get_all_admins():
-    # Pego a lista de todos os analistas para poder trocar o ID pelo nome deles depois
-    url = "https://api.intercom.io/admins"
-    try:
-        r = requests.get(url, headers=HEADERS)
-        return {str(a['id']): a['name'] for a in r.json().get('admins', [])}
-    except:
-        return {}
+# Funções que buscam os dados lá no Intercom
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_n2_tickets(start_date, end_date):
@@ -148,17 +142,13 @@ def process_tickets(tickets, admin_map):
         # Regra do SLA: se o ticket está aberto há 5 dias ou mais, ganha bolinha vermelha
         dias_aberto = (hoje - dt_criacao_raw).days
         indicador_sla = ""
-        status_abertos = ['Aberto', 'Em andamento', 'Em Andamento', 'Em Análise N2', 'Esperando por você']
-        
-        if status_atual in status_abertos:
+        if status_atual in STATUS_ATIVOS:
             indicador_sla = "🔴" if dias_aberto >= 5 else "🟢"
         
         # Garanto que pego a data certa quando o ticket recebe um status de finalizado
         data_finalizacao = "-"
         tempo_resolucao = "-" # Cria a variável vazia por padrão
-        status_conclusao = ['Resolvido', 'Fechado', 'Concluído', 'Concluído N2']
-        
-        if status_atual in status_conclusao or t.get('open') is False:
+        if status_atual in STATUS_CONCLUIDOS or t.get('open') is False:
             data_finalizacao = dt_update_raw.strftime("%d/%m/%Y %H:%M")
             
             # Calcula o tempo que levou para ser resolvido
@@ -249,7 +239,7 @@ with st.sidebar:
 if btn_run:
     start, end = periodo
     with st.spinner("Buscando tickets no Intercom..."):
-        admins = get_all_admins()
+        admins = get_admins_map(INTERCOM_ACCESS_TOKEN)
         raw_data = fetch_n2_tickets(start, end)
         
         if raw_data:
@@ -278,16 +268,7 @@ if 'df_n2' in st.session_state:
         st.markdown("### ⚙️ Filtros Globais")
         
         # Deixo nossa equipe já pré-configurada para não precisar digitar toda vez
-        time_atendimento = [
-            'rhayslla.junca@produttivo.com.br',
-            'douglas.david@produttivo.com.br',
-            'aline.souza@produttivo.com.br',
-            'danielle.ghesini@produttivo.com.br',
-            'jenyffer.souza@produttivo.com.br',
-            'marcelo.misugi@produttivo.com.br',
-            'heloisa.atm.slv@produttivo.com.br',
-            'bruno.braga@produttivo.com.br'
-        ]
+        time_atendimento = get_emails_equipe()  # lista única (utils.py ou Secrets)
         
         # Limpo os valores vazios para não dar erro na hora de colocar em ordem alfabética
         criadores_unicos = sorted(df_completo['Criado por'].dropna().astype(str).unique())
@@ -308,7 +289,7 @@ if 'df_n2' in st.session_state:
         
     # Limpeza da base para garantir que o backlog só tenha tickets realmente ativos
     # Adicionamos o 'Esperando por você' aqui também
-    status_ativos = ['Aberto', 'Em andamento', 'Em Andamento', 'Em Análise N2', 'Esperando por você']
+    status_ativos = STATUS_ATIVOS
     df = df[(df['Origem'] == 'Período') | ((df['Origem'] == 'Backlog') & (df['Status Intercom'].isin(status_ativos)))]
     
     # Crio as caixinhas com os números rápidos para bater o olho e ver como estamos
@@ -318,7 +299,7 @@ if 'df_n2' in st.session_state:
     abertos_periodo = len(df[(df['Status Intercom'].isin(status_ativos)) & (df['Origem'] == 'Período')])
     abertos_backlog = len(df[(df['Status Intercom'].isin(status_ativos)) & (df['Origem'] == 'Backlog')])
     
-    resolvidos = len(df[df['Status Intercom'].isin(['Resolvido', 'Fechado', 'Concluído', 'Concluído N2'])])
+    resolvidos = len(df[df['Status Intercom'].isin(STATUS_CONCLUIDOS)])
     k1.metric("Total de Tickets", total)
     k1.caption("Após filtros")
     
@@ -453,7 +434,6 @@ if 'df_n2' in st.session_state:
     df_periodo = df_exibicao[df_exibicao['Origem'] == 'Período']
 
     # Para o Backlog, filtramos para mostrar apenas os chamados que realmente estão ativos
-    status_ativos = ['Aberto', 'Em andamento', 'Em Andamento', 'Esperando por você', 'Em Análise N2']
     df_backlog = df_exibicao[(df_exibicao['Origem'] == 'Backlog') & (df_exibicao['Status Intercom'].isin(status_ativos))]
 
     # Crio as abas já mostrando o número de chamados em cada uma
@@ -479,3 +459,4 @@ if 'df_n2' in st.session_state:
             st.dataframe(df_backlog, use_container_width=True, hide_index=True, column_config=config_colunas)
         else:
             st.success("🎉 Nenhum chamado antigo pendente no Backlog!")
+
