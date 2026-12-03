@@ -9,7 +9,7 @@ import google.generativeai as genai
 import re
 
 # Importação do utils
-from utils import check_password, logout_button
+from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br
 
 # Configurações
 st.set_page_config(page_title="Relatório Gerencial Intercom", page_icon="📊", layout="wide")
@@ -123,8 +123,7 @@ def get_all_admins():
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_conversations(start_date, end_date, team_ids=None, regra_mesclada="Incluir Todas"):
     url = "https://api.intercom.io/conversations/search"
-    ts_start = int(datetime.combine(start_date, datetime.min.time()).timestamp())
-    ts_end = int(datetime.combine(end_date, datetime.max.time()).timestamp())
+    ts_start, ts_end = periodo_em_timestamps(start_date, end_date)
     
     query_rules = [
         {"field": "created_at", "operator": ">", "value": ts_start},
@@ -394,7 +393,7 @@ def process_data(conversas, mapping, admin_map):
         row = {
             "ID": c['id'],
             "timestamp_real": c['created_at'], 
-            "Data": (datetime.fromtimestamp(c['created_at']) - timedelta(hours=3)).strftime("%d/%m/%Y %H:%M"),
+            "Data": datetime.fromtimestamp(c['created_at'], tz=FUSO_BR).strftime("%d/%m/%Y %H:%M"),
             "Equipe": nome_equipe,
             "Origem": origem,
             "Estado": estado_pt,
@@ -488,7 +487,7 @@ with st.sidebar:
         st.cache_data.clear()
         st.success("Limpo!")
 
-    data_hoje = datetime.now()
+    data_hoje = hoje_br()
     periodo = st.date_input("Período", (data_hoje - timedelta(days=7), data_hoje), format="DD/MM/YYYY")
     team_input = st.text_input("IDs dos Times:", value="2975006")
     
@@ -614,7 +613,7 @@ if 'df_final' in st.session_state:
         
         df_tempo = df.copy()
         # Converte o timestamp para data agrupada por dia
-        df_tempo['Data_Agrupamento'] = (pd.to_datetime(df_tempo['timestamp_real'], unit='s') - timedelta(hours=3)).dt.date
+        df_tempo['Data_Agrupamento'] = pd.to_datetime(df_tempo['timestamp_real'], unit='s', utc=True).dt.tz_convert(FUSO_BR).dt.date
         vol_tempo = df_tempo.groupby('Data_Agrupamento').size().reset_index(name='Volume')
         
         fig_bar = px.bar(vol_tempo, x='Data_Agrupamento', y='Volume', text='Volume', title="Volume Diário de Conversas")
@@ -1066,7 +1065,9 @@ if 'df_final' in st.session_state:
                             cols_comentarios = ["Data", "Atendente", "Motivo de Contato", "CSAT Nota", "CSAT Comentario", "Link"]
                             cols_disp_comentarios = [c for c in cols_comentarios if c in df_comentarios.columns]
                             
-                            df_comentarios = df_comentarios.sort_values(by="Data", ascending=False)
+                            # Ordena pelo timestamp: a coluna "Data" é texto dd/mm/aaaa e ordenaria pelo dia, não pela data
+                            col_ordem = "timestamp_real" if "timestamp_real" in df_comentarios.columns else "Data"
+                            df_comentarios = df_comentarios.sort_values(by=col_ordem, ascending=False)
                             
                             st.dataframe(
                                 df_comentarios[cols_disp_comentarios],
