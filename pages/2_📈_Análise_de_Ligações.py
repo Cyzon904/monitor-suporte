@@ -5,7 +5,7 @@ from requests.auth import HTTPBasicAuth
 from datetime import datetime, timezone, timedelta
 import plotly.express as px
 import plotly.graph_objects as go
-from utils import check_password, make_api_request
+from utils import check_password, make_api_request, periodo_em_timestamps, hoje_br
 
 st.set_page_config(page_title="Análise de volume por horário", page_icon="📈", layout="wide")
 
@@ -132,9 +132,9 @@ def buscar_dados_aircall_detalhados(ts_inicio, ts_fim):
 
 col1, col2, col3 = st.columns([1, 1, 2])
 with col1:
-    data_inicio = st.date_input("Data de Início", datetime.today() - timedelta(days=7))
+    data_inicio = st.date_input("Data de Início", hoje_br() - timedelta(days=7))
 with col2:
-    data_fim = st.date_input("Data Final", datetime.today())
+    data_fim = st.date_input("Data Final", hoje_br())
 with col3:
     st.write("")
     st.write("")
@@ -143,8 +143,7 @@ with col3:
 st.markdown("---")
 
 if gerar_relatorio:
-    ts_start = int(datetime.combine(data_inicio, datetime.min.time()).timestamp())
-    ts_end = int(datetime.combine(data_fim, datetime.max.time()).timestamp())
+    ts_start, ts_end = periodo_em_timestamps(data_inicio, data_fim)
     
     with st.spinner("Mapeando histórico telefônico..."):
         lista_bruta = buscar_dados_aircall_detalhados(ts_start, ts_end)
@@ -165,6 +164,7 @@ if gerar_relatorio:
                     continue
                 
                 todos_detalhes.append({
+                    "Data_Timestamp": d["Data_Timestamp"],  # usado para ordenar por data real
                     "Agente": nome_agente,
                     "Data": dt_obj.strftime('%d/%m/%Y'),
                     "Hora": hora,
@@ -302,7 +302,7 @@ if 'df_picos' in st.session_state:
                 df_perdas_principal = pd.DataFrame()
             
             if not df_perdas_principal.empty:
-                df_exibicao_perdas = df_perdas_principal[["Data", "Hora", "Status", "Nome Cliente", "Número Cliente", "Linha Nome"]].sort_values(by=["Data", "Hora"], ascending=[False, False])
+                df_exibicao_perdas = df_perdas_principal.sort_values(by="Data_Timestamp", ascending=False)[["Data", "Hora", "Status", "Nome Cliente", "Número Cliente", "Linha Nome"]]
                 st.dataframe(df_exibicao_perdas, use_container_width=True, hide_index=True)
             else:
                 st.success("Excelente. Nenhuma ligação perdida nas linhas principais neste período.")
@@ -327,7 +327,7 @@ if 'df_picos' in st.session_state:
             else:
                 st.dataframe(recorrentes, use_container_width=True, hide_index=True)
 
-            csv = df_base.to_csv(index=False, sep=';').encode('utf-8-sig')
+            csv = df_base.drop(columns=["Data_Timestamp"], errors="ignore").to_csv(index=False, sep=';').encode('utf-8-sig')
             st.download_button(
                 label="📥 Baixar Dados da Escala",
                 data=csv,
@@ -338,3 +338,4 @@ if 'df_picos' in st.session_state:
             )
     else:
         st.warning("Nenhuma ligação encontrada para o período selecionado.")
+
