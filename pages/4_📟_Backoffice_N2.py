@@ -8,7 +8,7 @@ from io import BytesIO
 import re
 
 # Puxando as funções de segurança e botão de sair que já usamos em outros lugares
-from utils import check_password, logout_button
+from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br
 
 # Configurando a carinha da página e o título que aparece na aba do navegador
 st.set_page_config(page_title="Monitoramento N2", page_icon="📟", layout="wide")
@@ -51,8 +51,7 @@ def get_all_admins():
 def fetch_n2_tickets(start_date, end_date):
     url = "https://api.intercom.io/tickets/search"
     # Transformo as datas que escolhi na tela no formato que o Intercom entende
-    ts_start = int(datetime.combine(start_date, datetime.min.time()).timestamp())
-    ts_end = int(datetime.combine(end_date, datetime.max.time()).timestamp())
+    ts_start, ts_end = periodo_em_timestamps(start_date, end_date)
     
     # Criei essa função menor para fazer a busca e ler todas as páginas de resultados sem repetir código
     def executar_busca(payload):
@@ -128,7 +127,7 @@ def fetch_n2_tickets(start_date, end_date):
 def process_tickets(tickets, admin_map):
     # Aqui eu limpo e organizo os dados brutos que vieram da API
     rows = []
-    hoje = datetime.now()
+    hoje = datetime.now(FUSO_BR)
     
     for t in tickets:
         attrs = t.get('ticket_attributes', {})
@@ -142,9 +141,9 @@ def process_tickets(tickets, admin_map):
         else:
             status_atual = t.get('ticket_state_internal_label', t.get('ticket_state'))
         
-        # Ajusto o fuso horário subtraindo 3 horas para bater com o horário do Brasil
-        dt_criacao_raw = datetime.fromtimestamp(t['created_at']) - timedelta(hours=3)
-        dt_update_raw = datetime.fromtimestamp(t['updated_at']) - timedelta(hours=3)
+        # Converto para o horário de Brasília (o servidor roda em UTC)
+        dt_criacao_raw = datetime.fromtimestamp(t['created_at'], tz=FUSO_BR)
+        dt_update_raw = datetime.fromtimestamp(t['updated_at'], tz=FUSO_BR)
         
         # Regra do SLA: se o ticket está aberto há 5 dias ou mais, ganha bolinha vermelha
         dias_aberto = (hoje - dt_criacao_raw).days
@@ -202,6 +201,7 @@ def process_tickets(tickets, admin_map):
         link_jira_completo = f"https://produttivo.atlassian.net/browse/{codigo_jira}" if codigo_jira and codigo_jira != '-' else None
 
         row = {
+            "_ts_criacao": t['created_at'],  # só para ordenar; removido antes de exibir
             "SLA": indicador_sla,
             "ID Ticket": t.get('ticket_id'),
             "Origem": t.get('_origem_fila', 'Período'),
@@ -240,7 +240,7 @@ st.title("📟 Painel Back-office: Tecnologia N2")
 
 with st.sidebar:
     st.header("Filtros")
-    data_hoje = datetime.now()
+    data_hoje = hoje_br()
     periodo = st.date_input("Período de abertura", (data_hoje - timedelta(days=15), data_hoje), format="DD/MM/YYYY")
     btn_run = st.button("🚀 Atualizar Dados", type="primary")
     logout_button()
@@ -260,10 +260,11 @@ if btn_run:
             df['ordem_prioridade'] = df['SLA'].map(prioridade)
             
             # Ordeno pela cor e depois deixo os mais antigos sempre em cima para darmos prioridade
-            df = df.sort_values(by=['ordem_prioridade', 'Data Criação'], ascending=[True, True])
+            # Uso o timestamp, porque "Data Criação" é texto dd/mm/aaaa e ordenaria pelo dia, não pela data
+            df = df.sort_values(by=['ordem_prioridade', '_ts_criacao'], ascending=[True, True])
             
-            # Apago a coluna de prioridade para ela não aparecer na tela
-            df = df.drop(columns=['ordem_prioridade'])
+            # Apago as colunas auxiliares para elas não aparecerem na tela
+            df = df.drop(columns=['ordem_prioridade', '_ts_criacao'])
             
             st.session_state['df_n2'] = df
         else:
@@ -442,7 +443,7 @@ if 'df_n2' in st.session_state:
             st.download_button(
                 label="📥 Baixar Excel",
                 data=excel_file,
-                file_name=f"Relatorio_Backoffice_N2_{datetime.now().strftime('%d_%m_%Y')}.xlsx",
+                file_name=f"Relatorio_Backoffice_N2_{hoje_br().strftime('%d_%m_%Y')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
                 type="primary"
