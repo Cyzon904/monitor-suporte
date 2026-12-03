@@ -7,9 +7,16 @@ from datetime import datetime, timedelta
 from io import BytesIO
 import google.generativeai as genai
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+try:
+    # Permite que as threads usem o cache do Streamlit sem avisos de "missing ScriptRunContext"
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+except ImportError:
+    add_script_run_ctx = get_script_run_ctx = None
 
 # Importação do utils
-from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br
+from utils import check_password, logout_button, FUSO_BR, periodo_em_timestamps, hoje_br, get_admins_map
 
 # Configurações
 st.set_page_config(page_title="Relatório Gerencial Intercom", page_icon="📊", layout="wide")
@@ -111,17 +118,8 @@ def get_attribute_definitions():
     except:
         return {}
 
-@st.cache_data(ttl=3600)
-def get_all_admins():
-    url = "https://api.intercom.io/admins"
-    try:
-        r = requests.get(url, headers=HEADERS)
-        return {str(a['id']): a['name'] for a in r.json().get('admins', [])}
-    except:
-        return {}
-
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_conversations(start_date, end_date, team_ids=None, regra_mesclada="Incluir Todas"):
+def fetch_conversations(start_date, end_date, team_ids=None):
     url = "https://api.intercom.io/conversations/search"
     ts_start, ts_end = periodo_em_timestamps(start_date, end_date)
     
@@ -157,46 +155,114 @@ def fetch_conversations(start_date, end_date, team_ids=None, regra_mesclada="Inc
     status_text.empty()
     return conversas
 
+# Quantas buscas de contato/empresa rodam ao mesmo tempo (o mesmo valor do relatório de mesclagens)
+CONTATOS_EM_PARALELO = 5
+CONTATO_VAZIO = ("-", [], None, None)
+
+class FalhaTemporariaAPI(Exception):
+    """Erro passageiro (limite da API, queda de rede). Não entra no cache de 24h."""
+
+_sessao_http = threading.local()
+
+def _get_intercom(url, tentativas=4):
+    """
+    GET no Intercom com espera automática quando a API responde 429 (limite de requisições).
+    Devolve o JSON, ou None se o registro não existe (404).
+    Qualquer outra falha levanta FalhaTemporariaAPI, para o resultado não ficar guardado no cache.
+    """
+    sessao = getattr(_sessao_http, "s", None)
+    if sessao is None:
+        sessao = _sessao_http.s = requests.Session()
+    for tentativa in range(tentativas):
+        try:
+            r = sessao.get(url, headers=HEADERS, timeout=15)
+        except requests.RequestException as e:
+            if tentativa == tentativas - 1:
+                raise FalhaTemporariaAPI(str(e))
+            time.sleep(2 ** tentativa)
+            continue
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code == 404:
+            return None
+        if r.status_code == 429 or r.status_code >= 500:
+            reset = r.headers.get("X-RateLimit-Reset")
+            try:
+                espera = int(reset) - int(time.time()) + 1 if reset else 2 ** tentativa
+            except ValueError:
+                espera = 2 ** tentativa
+            time.sleep(min(max(1, espera), 60))
+            continue
+        raise FalhaTemporariaAPI(f"HTTP {r.status_code}")
+    raise FalhaTemporariaAPI("limite de tentativas atingido")
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_company_info(company_id):
     padrao = {"Empresa": f"ID {company_id}", "Tamanho da Empresa": None, "Segmento da Empresa": None, "Status": None}
-    url = f"https://api.intercom.io/companies/{company_id}"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
-        if r.status_code == 200:
-            d = r.json()
-            attrs = d.get("custom_attributes") or {}
-            return {
-                "Empresa": d.get("name") or padrao["Empresa"],
-                "Tamanho da Empresa": attrs.get("tamanho_da_empresa"),
-                "Segmento da Empresa": attrs.get("segmento_da_empresa"),
-                "Status": attrs.get("status"),
-            }
-    except Exception:
-        pass
-    return padrao
+    d = _get_intercom(f"https://api.intercom.io/companies/{company_id}")
+    if not d:
+        return padrao
+    attrs = d.get("custom_attributes") or {}
+    return {
+        "Empresa": d.get("name") or padrao["Empresa"],
+        "Tamanho da Empresa": attrs.get("tamanho_da_empresa"),
+        "Segmento da Empresa": attrs.get("segmento_da_empresa"),
+        "Status": attrs.get("status"),
+    }
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_user_and_company(contact_id):
     """Devolve e-mail, lista de TODAS as empresas, role (user/lead) e member_role (admin/member...) do contato."""
     if not contact_id:
-        return "-", [], None, None
-    url = f"https://api.intercom.io/contacts/{contact_id}"
+        return CONTATO_VAZIO
+    d = _get_intercom(f"https://api.intercom.io/contacts/{contact_id}")
+    if not d:
+        return CONTATO_VAZIO
+    email = d.get('email') or "-"
+    role = d.get('role')                                            # "user" ou "lead"
+    member_role = (d.get('custom_attributes') or {}).get('member_role')  # "admin", "member", ...
+    empresas = []
+    for comp in (d.get('companies') or {}).get('data', []):
+        if comp.get('id'):
+            empresas.append(get_company_info(comp['id']))
+    return email, empresas, role, member_role
+
+def _contato_seguro(contact_id):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
-        if r.status_code == 200:
-            d = r.json()
-            email = d.get('email') or "-"
-            role = d.get('role')                                            # "user" ou "lead"
-            member_role = (d.get('custom_attributes') or {}).get('member_role')  # "admin", "member", ...
-            empresas = []
-            for comp in d.get('companies', {}).get('data', []):
-                if comp.get('id'):
-                    empresas.append(get_company_info(comp['id']))
-            return email, empresas, role, member_role
-    except Exception:
-        pass
-    return "-", [], None, None
+        return get_user_and_company(contact_id)
+    except FalhaTemporariaAPI:
+        return CONTATO_VAZIO
+
+def contact_id_da_conversa(c):
+    """Tenta achar o ID do cliente atrelado à conversa."""
+    if (c.get('contacts') or {}).get('contacts'):
+        return c['contacts']['contacts'][0].get('id')
+    author = (c.get('source') or {}).get('author') or {}
+    if author.get('type') in ['user', 'lead', 'contact']:
+        return author.get('id')
+    return None
+
+def buscar_contatos_em_paralelo(contact_ids):
+    """Busca vários contatos (e as empresas deles) ao mesmo tempo. Devolve {contact_id: dados}."""
+    ids = [cid for cid in dict.fromkeys(contact_ids) if cid]
+    resultados = {}
+    if not ids:
+        return resultados
+
+    ctx = get_script_run_ctx() if get_script_run_ctx else None
+    def preparar_thread():
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+
+    progresso = st.empty()
+    with ThreadPoolExecutor(max_workers=CONTATOS_EM_PARALELO, initializer=preparar_thread) as executor:
+        futuros = {executor.submit(_contato_seguro, cid): cid for cid in ids}
+        for feitos, futuro in enumerate(as_completed(futuros), start=1):
+            resultados[futuros[futuro]] = futuro.result()
+            if feitos % 20 == 0 or feitos == len(ids):
+                progresso.caption(f"👥 Carregando dados dos clientes... {feitos} de {len(ids)}")
+    progresso.empty()
+    return resultados
 
 def escolher_empresa(empresas, tamanho_conv, segmento_conv):
     """
@@ -276,6 +342,10 @@ def eh_ticket_interno(c):
 
 def process_data(conversas, mapping, admin_map):
     rows = []
+    # Busca todos os contatos de uma vez, em paralelo, antes de montar as linhas
+    contatos = buscar_contatos_em_paralelo(
+        contact_id_da_conversa(c) for c in conversas if not eh_ticket_interno(c)
+    )
     for c in conversas:
         if eh_ticket_interno(c):
             continue
@@ -302,17 +372,9 @@ def process_data(conversas, mapping, admin_map):
         else:
             origem = "Receptiva (Cliente)"
             
-                # Tenta achar o ID do cliente atrelado à conversa
-        contact_id = None
-        email_user, empresas_contato, role_contato, member_role = "-", [], None, None
-
-        if c.get('contacts', {}).get('contacts'):
-            contact_id = c['contacts']['contacts'][0].get('id')
-        elif autor_tipo in ['user', 'lead', 'contact']:
-            contact_id = author.get('id')
-
-        if contact_id:
-            email_user, empresas_contato, role_contato, member_role = get_user_and_company(contact_id)
+        # Dados do cliente (já buscados em paralelo no início)
+        contact_id = contact_id_da_conversa(c)
+        email_user, empresas_contato, role_contato, member_role = contatos.get(contact_id, CONTATO_VAZIO)
 
         # Porte e segmento gravados na CONVERSA (pedido #638)
         attrs = c.get('custom_attributes') or {}
@@ -500,9 +562,8 @@ if btn_run:
     
     with st.spinner("Analisando dados..."):
         mapa = get_attribute_definitions()
-        admins_map = get_all_admins()
+        admins_map = get_admins_map(INTERCOM_ACCESS_TOKEN)
         
-        # NOVO: Passando o filtro selecionado para a função
         raw = fetch_conversations(start, end, ids_times)
         
         if raw:
@@ -1318,3 +1379,4 @@ if 'df_final' in st.session_state:
                     st.success(f"Análise concluída para o ticket #{ticket_id_input}")
                     with st.expander("Ver Resultado da Análise", expanded=True):
                         st.info(resposta)
+
