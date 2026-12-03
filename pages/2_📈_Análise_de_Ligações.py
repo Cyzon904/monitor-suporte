@@ -5,7 +5,7 @@ from requests.auth import HTTPBasicAuth
 from datetime import datetime, timezone, timedelta
 import plotly.express as px
 import plotly.graph_objects as go
-from utils import check_password, make_api_request, periodo_em_timestamps, hoje_br
+from utils import check_password, periodo_em_timestamps, hoje_br, get_agentes_telefonia, get_admins_map
 
 st.set_page_config(page_title="Análise de volume por horário", page_icon="📈", layout="wide")
 
@@ -17,31 +17,13 @@ st.markdown("Descubra os horários de maior volume, chamadas perdidas e otimize 
 
 FUSO_BR = timezone(timedelta(hours=-3))
 
-AGENTS_MAP = {
-    "rhayslla.junca@produttivo.com.br": "5281911",
-    "douglas.david@produttivo.com.br": "5586698",
-    "aline.souza@produttivo.com.br": "5717251",
-    "heloisa.atm.slv@produttivo.com.br": "7455039",
-    "danielle.ghesini@produttivo.com.br": "7628368",
-    "jenyffer.souza@produttivo.com.br": "8115775",
-    "bruno.braga@produttivo.com.br": "7450383",
-    "jessica.zaruvne@produttivo.com.br": "11020708"
-}
+# Lista única da equipe (utils.py ou Secrets)
+AGENTS_MAP = get_agentes_telefonia()
 
 DIAS_SEMANA = {
     'Monday': '1-Segunda', 'Tuesday': '2-Terça', 'Wednesday': '3-Quarta',
     'Thursday': '4-Quinta', 'Friday': '5-Sexta', 'Saturday': '6-Sábado', 'Sunday': '7-Domingo'
 }
-
-@st.cache_data(ttl=300, show_spinner=False)
-def get_admin_details():
-    url = "https://api.intercom.io/admins" 
-    data = make_api_request("GET", url)
-    dados = {}
-    if data:
-        for admin in data.get('admins', []):
-            dados[str(admin['id'])] = admin['name']
-    return dados
 
 @st.cache_data(ttl=300, show_spinner=False)
 def buscar_dados_aircall_detalhados(ts_inicio, ts_fim):
@@ -147,7 +129,7 @@ if gerar_relatorio:
     
     with st.spinner("Mapeando histórico telefônico..."):
         lista_bruta = buscar_dados_aircall_detalhados(ts_start, ts_end)
-        admins = get_admin_details()
+        admins = get_admins_map()
         
         todos_detalhes = []
         for d in lista_bruta:
@@ -338,4 +320,5 @@ if 'df_picos' in st.session_state:
             )
     else:
         st.warning("Nenhuma ligação encontrada para o período selecionado.")
+
 
