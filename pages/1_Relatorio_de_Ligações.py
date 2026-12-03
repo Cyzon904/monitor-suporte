@@ -4,7 +4,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 from datetime import datetime, timezone, timedelta
 import io
-from utils import check_password, make_api_request
+from utils import check_password, make_api_request, periodo_em_timestamps, hoje_br
 
 st.set_page_config(page_title="Relatório de Telefonia", page_icon="📞", layout="wide")
 
@@ -177,9 +177,9 @@ if 'dados_relatorio' not in st.session_state:
 
 col1, col2, col3 = st.columns([1, 1, 2])
 with col1:
-    data_inicio = st.date_input("Data de Início", datetime.today() - timedelta(days=7))
+    data_inicio = st.date_input("Data de Início", hoje_br() - timedelta(days=7))
 with col2:
-    data_fim = st.date_input("Data Final", datetime.today())
+    data_fim = st.date_input("Data Final", hoje_br())
 with col3:
     st.write("")
     st.write("")
@@ -188,8 +188,7 @@ with col3:
 st.markdown("---")
 
 if gerar_relatorio:
-    ts_start = int(datetime.combine(data_inicio, datetime.min.time()).timestamp())
-    ts_end = int(datetime.combine(data_fim, datetime.max.time()).timestamp())
+    ts_start, ts_end = periodo_em_timestamps(data_inicio, data_fim)
     
     with st.spinner("Buscando histórico, durações e analisando direções..."):
         stats_aircall = buscar_dados_aircall_detalhados(ts_start, ts_end)
@@ -270,7 +269,8 @@ if st.session_state['dados_relatorio'] is not None:
                 "Direção": d["Direção"],
                 "Duração": d["Duração"],
                 "Destino": d["Destino"],
-                "Link da Gravação": d["Link"]
+                "Link da Gravação": d["Link"],
+                "_ts": d["Data_Timestamp"]  # só para ordenar; removido antes de exportar
             })
 
     if tabela_dados:
@@ -278,7 +278,8 @@ if st.session_state['dados_relatorio'] is not None:
         df_detalhes_geral = pd.DataFrame(lista_detalhes_export)
         
         if not df_detalhes_geral.empty:
-            df_detalhes_geral = df_detalhes_geral.sort_values(by="Data/Hora", ascending=False)
+            # Ordena pelo timestamp: "Data/Hora" é texto dd/mm/aaaa e ordenaria pelo dia
+            df_detalhes_geral = df_detalhes_geral.sort_values(by="_ts", ascending=False).drop(columns=["_ts"])
         
         buffer = io.BytesIO()
         with pd.ExcelWriter(buffer, engine='xlsxwriter') as writer:
@@ -343,3 +344,4 @@ if st.session_state['dados_relatorio'] is not None:
         
     else:
         st.warning("Nenhuma ligação encontrada para o time neste período.")
+
