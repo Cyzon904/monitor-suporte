@@ -121,11 +121,14 @@ def buscar_ligacoes_aircall(ts_inicio, ts_fim, aircall_id, aircall_token):
     return ligacoes
 
 
-def agregar_por_agente(ligacoes, linhas_selecionadas):
+def agregar_por_agente(ligacoes, linhas_selecionadas, min_segundos):
+    """min_segundos: tempo mínimo de conversa para a ligação contar como atendida.
+    Abaixo disso (caixa postal, mensagem da operadora, desligou na hora) vira "Curta"."""
     stats_por_id = {
         adm_id: {
             "inbound": 0,
             "inbound_perdidas": 0,
+            "curtas": 0,
             "outbound": 0,
             "outbound_atendidas": 0,
             "transferidas": 0,
@@ -160,23 +163,33 @@ def agregar_por_agente(ligacoes, linhas_selecionadas):
             adm_id = AGENTS_MAP[lig["user_email"]]
             stats = stats_por_id[adm_id]
 
+            efetiva = lig["atendida"] and lig["duracao_conversa"] >= min_segundos
+            curta = lig["atendida"] and not efetiva
+
             if lig["direcao"] == "inbound":
-                if lig["atendida"]:
+                if efetiva:
                     stats["inbound"] += 1
                     acao_str = "📥 Recebeu"
+                elif curta:
+                    stats["curtas"] += 1
+                    acao_str = f"⚡ Recebida (Curta < {min_segundos}s)"
                 else:
                     stats["inbound_perdidas"] += 1
                     acao_str = "📵 Recebida (Não Atendida)"
             else:
                 stats["outbound"] += 1
-                if lig["atendida"]:
+                if efetiva:
                     stats["outbound_atendidas"] += 1
                     acao_str = "📤 Ligou (Atendida)"
+                elif curta:
+                    stats["curtas"] += 1
+                    acao_str = f"⚡ Ligou (Curta < {min_segundos}s)"
                 else:
                     acao_str = "📤 Ligou (Não Atendida)"
 
-            # Só soma tempo em conversa (ligações não atendidas somam 0)
-            stats["duracao_total"] += lig["duracao_conversa"]
+            # Só soma tempo das ligações efetivas, para não distorcer o tempo médio
+            if efetiva:
+                stats["duracao_total"] += lig["duracao_conversa"]
             stats["detalhes"].append({**base, "Ação": acao_str, "Destino": "-"})
 
     return stats_por_id
@@ -189,7 +202,7 @@ def formatar_data(ts):
 
 
 def limpar_emoji(texto):
-    for emoji in ("📥 ", "📤 ", "🔄 ", "📵 "):
+    for emoji in ("📥 ", "📤 ", "🔄 ", "📵 ", "⚡ "):
         texto = texto.replace(emoji, "")
     return texto
 
@@ -248,14 +261,23 @@ if st.session_state["dados_relatorio"] is not None:
         lig["linha"] for lig in ligacoes
         if lig["user_email"] in AGENTS_MAP or lig["transf_by_email"] in AGENTS_MAP
     })
-    linhas_selecionadas = st.multiselect(
-        "Linhas da Aircall",
-        options=linhas_disponiveis,
-        default=linhas_disponiveis,
-        help="Para comparar com um export da Aircall filtrado por linha, deixe marcada só a mesma linha.",
-    )
+    f1, f2 = st.columns([3, 1])
+    with f1:
+        linhas_selecionadas = st.multiselect(
+            "Linhas da Aircall",
+            options=linhas_disponiveis,
+            default=linhas_disponiveis,
+            help="Para comparar com um export da Aircall filtrado por linha, deixe marcada só a mesma linha.",
+        )
+    with f2:
+        min_segundos = st.number_input(
+            "Conversa mínima (segundos)",
+            min_value=0, max_value=120, value=10, step=1,
+            help="Ligações atendidas com menos tempo de conversa que isso (caixa postal, "
+                 "mensagem da operadora, desligou na hora) contam como Curtas, não como atendidas.",
+        )
 
-    stats_aircall = agregar_por_agente(ligacoes, set(linhas_selecionadas))
+    stats_aircall = agregar_por_agente(ligacoes, set(linhas_selecionadas), int(min_segundos))
 
     tabela_dados = []
     lista_detalhes_export = []
@@ -297,6 +319,7 @@ if st.session_state["dados_relatorio"] is not None:
             "📥 Inbound": inb,
             "📵 Inbound Não Atendidas": inb_perdidas,
             "📤 Outbound (Atendidas)": outb_atendidas,
+            f"⚡ Curtas (< {int(min_segundos)}s)": stats["curtas"],
             "🔄 Transferidas": transf,
             "⏱️ Tempo em Conversa": formatar_segundos(duracao_total_agente),
             "⏳ Tempo Médio": formatar_segundos(tempo_medio),
