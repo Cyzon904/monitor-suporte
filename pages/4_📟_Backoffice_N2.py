@@ -193,12 +193,12 @@ def process_tickets(tickets, admin_map):
         row = {
             "_ts_criacao": t['created_at'],  # só para ordenar; removido antes de exibir
             "SLA": indicador_sla,
-            "ID Ticket": t.get('ticket_id'),
-            "Versão do app": attrs.get('Versão do app') or '-',  # Campo novo do ticket de backoffice (ex.: "iOS 1.68.40"); tickets antigos não têm, então mostram "-"
-            "Plataforma": attrs.get('Plataforma', '-'),
             "Empresa": attrs.get('Nome da Empresa', '-'),
+            "ID Ticket": t.get('ticket_id'),
             "Origem": t.get('_origem_fila', 'Período'),
             "Assunto": attrs.get('_default_title_', 'Sem Assunto'),
+            "Plataforma": attrs.get('Plataforma', '-'),
+            "Versão do app": attrs.get('Versão do app') or '-',  # Campo novo do ticket de backoffice (ex.: "iOS 1.68.40"); tickets antigos não têm, então mostram "-"
             "Data Criação": dt_criacao_raw.strftime("%d/%m/%Y %H:%M"),
             "Data Resolução": data_finalizacao,
             "Tempo de Resolução": tempo_resolucao,
@@ -347,11 +347,9 @@ if 'df_n2' in st.session_state:
         df_versao = df[df['Versão do app'] != '-']
         sem_versao = len(df) - len(df_versao)
         if not df_versao.empty:
-            df_ver = df_versao['Versão do app'].value_counts().reset_index()
-            # Ordem crescente para a versão com mais tickets ficar no topo da barra horizontal
-            df_ver = df_ver.sort_values('count', ascending=True)
-            fig_ver = px.bar(df_ver, x='count', y='Versão do app', orientation='h', text='count')
-            fig_ver.update_layout(xaxis_title="Tickets", yaxis_title=None)
+            # Gráfico de rosca, no mesmo estilo dos outros dois
+            fig_ver = px.pie(df_versao, names='Versão do app', hole=0.4)
+            fig_ver.update_traces(textinfo='value+percent')
             st.plotly_chart(fig_ver, use_container_width=True)
         else:
             st.info("Nenhum ticket com versão do app preenchida neste filtro.")
@@ -377,8 +375,8 @@ if 'df_n2' in st.session_state:
     with st.form("form_filtros_n2"):
         st.markdown("#### 🔍 Filtros da Lista Detalhada")
         
-        # Mudamos para 5 colunas
-        cf1, cf2, cf3, cf4, cf5 = st.columns(5)
+        # 6 colunas: entrou o filtro de Versão do app
+        cf1, cf2, cf3, cf4, cf5, cf6 = st.columns(6)
         
         with cf1:
             opcoes_analista = sorted(df['Analista N2'].dropna().astype(str).unique())
@@ -397,6 +395,10 @@ if 'df_n2' in st.session_state:
             filtro_sev = st.multiselect("Severidade", options=opcoes_sev)
             
         with cf5:
+            opcoes_versao = sorted(df['Versão do app'].dropna().astype(str).unique())
+            filtro_versao = st.multiselect("Versão do app", options=opcoes_versao)
+
+        with cf6:
             # Novo campo de busca por palavra-chave
             filtro_texto = st.text_input("Buscar palavra-chave")
 
@@ -414,6 +416,8 @@ if 'df_n2' in st.session_state:
         df_exibicao = df_exibicao[df_exibicao['Plataforma'].isin(filtro_plat)]
     if filtro_sev:
         df_exibicao = df_exibicao[df_exibicao['Severidade'].isin(filtro_sev)]
+    if filtro_versao:
+        df_exibicao = df_exibicao[df_exibicao['Versão do app'].isin(filtro_versao)]
         
     # Aplicando a busca por texto
     if filtro_texto:
