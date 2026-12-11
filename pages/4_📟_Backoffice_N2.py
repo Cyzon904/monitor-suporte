@@ -204,6 +204,8 @@ def process_tickets(tickets, admin_map):
             "Analista N2": admin_map.get(str(admin_id), "Não atribuído"),
             "Criado por": criador_limpo,
             "Plataforma": attrs.get('Plataforma', '-'),
+            # Campo novo do ticket de backoffice (ex.: "iOS 1.68.40"); tickets antigos não têm, então mostram "-"
+            "Versão do app": attrs.get('Versão do app') or '-',
             "Severidade": attrs.get('Severidade', '-'),
             "Empresa": attrs.get('Nome da Empresa', '-'),
             "Jira": link_jira_completo, # Enviamos a URL completa aqui
@@ -221,7 +223,8 @@ def converter_excel(df):
         
         # Alargo as colunas para o texto não ficar cortado quando a pessoa baixar
         worksheet = writer.sheets['Tickets N2']
-        worksheet.set_column('A:O', 20) 
+        # Uso a quantidade real de colunas, assim não preciso mexer aqui quando entrar campo novo
+        worksheet.set_column(0, len(df.columns) - 1, 20)
     return output.getvalue()
 
 # A partir daqui é a interface que aparece na tela do painel
