@@ -194,6 +194,9 @@ def process_tickets(tickets, admin_map):
             "_ts_criacao": t['created_at'],  # só para ordenar; removido antes de exibir
             "SLA": indicador_sla,
             "ID Ticket": t.get('ticket_id'),
+            "Versão do app": attrs.get('Versão do app') or '-',  # Campo novo do ticket de backoffice (ex.: "iOS 1.68.40"); tickets antigos não têm, então mostram "-"
+            "Plataforma": attrs.get('Plataforma', '-'),
+            "Empresa": attrs.get('Nome da Empresa', '-'),
             "Origem": t.get('_origem_fila', 'Período'),
             "Assunto": attrs.get('_default_title_', 'Sem Assunto'),
             "Data Criação": dt_criacao_raw.strftime("%d/%m/%Y %H:%M"),
@@ -203,11 +206,7 @@ def process_tickets(tickets, admin_map):
             "Status Jira": status_jira, 
             "Analista N2": admin_map.get(str(admin_id), "Não atribuído"),
             "Criado por": criador_limpo,
-            "Plataforma": attrs.get('Plataforma', '-'),
-            # Campo novo do ticket de backoffice (ex.: "iOS 1.68.40"); tickets antigos não têm, então mostram "-"
-            "Versão do app": attrs.get('Versão do app') or '-',
             "Severidade": attrs.get('Severidade', '-'),
-            "Empresa": attrs.get('Nome da Empresa', '-'),
             "Jira": link_jira_completo, # Enviamos a URL completa aqui
             "Link Ticket": f"https://app.intercom.com/a/inbox/{WORKSPACE_ID}/inbox/conversation/{t.get('id')}?view=TableFullscreen",
             "Link Conversa Original": link_conversa
@@ -315,7 +314,7 @@ if 'df_n2' in st.session_state:
 
     st.divider()
 
-    # Ajustei para 3 colunas para caber o novo gráfico
+    # 3 colunas: Situação, Versão do App e Plataforma
     col_graf1, col_graf2, col_graf3 = st.columns(3)
 
     with col_graf1:
@@ -343,11 +342,21 @@ if 'df_n2' in st.session_state:
             st.info("Nenhum ticket encontrado com este filtro.")
 
     with col_graf2:
-        st.subheader("Carga por Analista")
-        if not df.empty:
-            df_adm = df['Analista N2'].value_counts().reset_index()
-            fig_adm = px.bar(df_adm, x='count', y='Analista N2', orientation='h', text='count')
-            st.plotly_chart(fig_adm, use_container_width=True)
+        st.subheader("Versão do App")
+        # Tickets antigos (antes do campo existir) vêm com "-", então deixo eles fora do gráfico
+        df_versao = df[df['Versão do app'] != '-']
+        sem_versao = len(df) - len(df_versao)
+        if not df_versao.empty:
+            df_ver = df_versao['Versão do app'].value_counts().reset_index()
+            # Ordem crescente para a versão com mais tickets ficar no topo da barra horizontal
+            df_ver = df_ver.sort_values('count', ascending=True)
+            fig_ver = px.bar(df_ver, x='count', y='Versão do app', orientation='h', text='count')
+            fig_ver.update_layout(xaxis_title="Tickets", yaxis_title=None)
+            st.plotly_chart(fig_ver, use_container_width=True)
+        else:
+            st.info("Nenhum ticket com versão do app preenchida neste filtro.")
+        if sem_versao:
+            st.caption(f"{sem_versao} ticket(s) sem versão informada ficaram fora do gráfico.")
 
     with col_graf3:
         st.subheader("Plataforma")
@@ -462,4 +471,3 @@ if 'df_n2' in st.session_state:
             st.dataframe(df_backlog, use_container_width=True, hide_index=True, column_config=config_colunas)
         else:
             st.success("🎉 Nenhum chamado antigo pendente no Backlog!")
-
