@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import requests
+import time
 from requests.auth import HTTPBasicAuth
 from datetime import datetime, timezone, timedelta
 import io
@@ -15,149 +16,186 @@ st.title("📞 Relatório de Telefonia da Equipe")
 st.markdown("Acompanhe o volume de ligações recebidas, ativas e tempo de conversação.")
 
 FUSO_BR = timezone(timedelta(hours=-3))
+URL_CALLS = "https://api.aircall.io/v1/calls"
+MAX_TENTATIVAS_429 = 5
 
 # Lista única da equipe (utils.py ou Secrets)
 AGENTS_MAP = get_agentes_telefonia()
 
+
 def formatar_segundos(segundos):
     if pd.isna(segundos) or segundos == 0:
         return "00:00"
-    
+
     segundos = int(segundos)
     m, s = divmod(segundos, 60)
     h, m = divmod(m, 60)
-    
+
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
 
-@st.cache_data(ttl=300, show_spinner=False)
-def buscar_dados_aircall_detalhados(ts_inicio, ts_fim):
-    if "AIRCALL_ID" not in st.secrets or "AIRCALL_TOKEN" not in st.secrets:
-        st.error("Credenciais do Aircall não configuradas nos secrets.")
-        return {}
-        
-    url = "https://api.aircall.io/v1/calls"
-    auth = HTTPBasicAuth(st.secrets["AIRCALL_ID"], st.secrets["AIRCALL_TOKEN"])
-    
-    params = {
-        "from": ts_inicio,
-        "to": ts_fim,
-        "order": "desc",
-        "per_page": 50
+
+def _email(obj):
+    """Devolve o e-mail em minúsculas, mesmo quando o objeto ou o campo vêm como None."""
+    return ((obj or {}).get("email") or "").lower()
+
+
+def _foi_atendida(call):
+    return call.get("answered_at") is not None and not call.get("missed_call_reason")
+
+
+def _normalizar(call):
+    """Extrai só o que o relatório usa de cada ligação da API."""
+    transferred_to = call.get("transferred_to") or {}
+    destino = "Desconhecido"
+    if transferred_to:
+        if transferred_to.get("name"):
+            destino = transferred_to["name"]
+        elif transferred_to.get("email"):
+            destino = transferred_to["email"].split("@")[0]
+        elif transferred_to.get("number"):
+            destino = transferred_to["number"]
+
+    atendida = _foi_atendida(call)
+
+    # Tempo em conversa: do atendimento até o fim (sem espera, URA e toque)
+    if atendida and call.get("ended_at"):
+        duracao_conversa = max(call["ended_at"] - call["answered_at"], 0)
+    else:
+        duracao_conversa = 0
+
+    return {
+        "id": call["id"],
+        "started_at": call.get("started_at") or 0,
+        "direcao": call.get("direction", "inbound"),
+        "atendida": atendida,
+        "motivo_perda": call.get("missed_call_reason") or "",
+        "duracao_conversa": duracao_conversa,
+        "duracao_total": call.get("duration") or 0,
+        "telefone": call.get("raw_digits") or "Desconhecido",
+        "linha": (call.get("number") or {}).get("name") or "Sem linha",
+        "user_email": _email(call.get("user")),
+        "transf_by_email": _email(call.get("transferred_by")),
+        "destino": destino,
+        "link": f"https://assets.aircall.io/calls/{call['id']}/recording",
     }
-    
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def buscar_ligacoes_aircall(ts_inicio, ts_fim, aircall_id, aircall_token):
+    """Busca todas as páginas do período. Lança exceção em caso de erro,
+    para que um resultado incompleto nunca fique em cache."""
+    auth = HTTPBasicAuth(aircall_id, aircall_token)
+    params = {"from": ts_inicio, "to": ts_fim, "order": "desc", "per_page": 50}
+
+    ligacoes = []
+    page = 1
+    tentativas_429 = 0
+
+    while True:
+        params["page"] = page
+        response = requests.get(URL_CALLS, auth=auth, params=params, timeout=30)
+
+        if response.status_code == 429:
+            tentativas_429 += 1
+            if tentativas_429 > MAX_TENTATIVAS_429:
+                raise RuntimeError("Limite de requisições da Aircall atingido várias vezes seguidas. Tente de novo em 1 minuto.")
+            espera = int(response.headers.get("Retry-After", 10))
+            time.sleep(min(max(espera, 1), 60))
+            continue
+
+        response.raise_for_status()
+        tentativas_429 = 0
+
+        data = response.json()
+        for call in data.get("calls", []):
+            if call.get("status") == "done":
+                ligacoes.append(_normalizar(call))
+
+        if data.get("meta", {}).get("next_page_link"):
+            page += 1
+        else:
+            break
+
+    return ligacoes
+
+
+def agregar_por_agente(ligacoes, linhas_selecionadas):
     stats_por_id = {
         adm_id: {
-            "inbound": 0, 
-            "outbound": 0, 
-            "outbound_atendidas": 0, 
-            "transferidas": 0, 
-            "duracao_total": 0, 
-            "destinos": [], 
-            "detalhes": []
-        } 
+            "inbound": 0,
+            "inbound_perdidas": 0,
+            "outbound": 0,
+            "outbound_atendidas": 0,
+            "transferidas": 0,
+            "duracao_total": 0,
+            "destinos": [],
+            "detalhes": [],
+        }
         for adm_id in AGENTS_MAP.values()
     }
-    
-    page = 1
-    
-    while True:
-        params['page'] = page
-        try:
-            response = requests.get(url, auth=auth, params=params)
-            if response.status_code != 200: break
-                
-            data = response.json()
-            calls = data.get('calls', [])
-            if not calls: break
-                
-            for call in calls:
-                status = call.get('status')
-                if status != 'done':
-                    continue 
-                    
-                user = call.get('user', {})
-                user_email = user.get('email', '').lower() if user else ""
-                
-                transferred_by = call.get('transferred_by', {})
-                transf_by_email = transferred_by.get('email', '').lower() if transferred_by else ""
-                
-                transferred_to = call.get('transferred_to', {})
-                destino = "Desconhecido"
-                if transferred_to:
-                    if transferred_to.get('name'):
-                        destino = transferred_to.get('name')
-                    elif transferred_to.get('email'):
-                        destino = transferred_to.get('email').split('@')[0]
-                    elif transferred_to.get('number'):
-                        destino = transferred_to.get('number')
-                
-                direcao = call.get('direction', 'inbound') 
-                duracao = call.get('duration', 0)
-                numero_telefone = call.get('raw_digits', 'Desconhecido') 
-                
-                link_gravacao = f"https://assets.aircall.io/calls/{call['id']}/recording"
-                ts_ligacao = call.get('started_at', 0)
-                
-                if transf_by_email in AGENTS_MAP:
-                    adm_id = AGENTS_MAP[transf_by_email]
-                    stats_por_id[adm_id]["transferidas"] += 1
-                    stats_por_id[adm_id]["destinos"].append(destino)
-                    stats_por_id[adm_id]["detalhes"].append({
-                        "Data_Timestamp": ts_ligacao, 
-                        "Telefone": numero_telefone, 
-                        "Ação": "🔄 Transferiu",
-                        "Direção": "Entrada (In)" if direcao == 'inbound' else "Saída (Out)",
-                        "Duração": formatar_segundos(duracao),
-                        "Destino": destino,
-                        "Link": link_gravacao
-                    })
-                
-                if user_email in AGENTS_MAP:
-                    adm_id = AGENTS_MAP[user_email]
-                    
-                    stats_por_id[adm_id]["duracao_total"] += duracao
-                    
-                    if direcao == 'inbound':
-                        stats_por_id[adm_id]["inbound"] += 1
-                        acao_str = "📥 Recebeu"
-                        dir_str = "Entrada (In)"
-                    else:
-                        stats_por_id[adm_id]["outbound"] += 1
-                        
-                        atendida_de_fato = call.get('answered_at') is not None and not call.get('missed_call_reason')
-                        
-                        if atendida_de_fato:
-                            stats_por_id[adm_id]["outbound_atendidas"] += 1
-                            acao_str = "📤 Ligou (Atendida)"
-                        else:
-                            acao_str = "📤 Ligou (Não Atendida)"
-                        
-                        dir_str = "Saída (Out)"
 
-                    stats_por_id[adm_id]["detalhes"].append({
-                        "Data_Timestamp": ts_ligacao, 
-                        "Telefone": numero_telefone,
-                        "Ação": acao_str,
-                        "Direção": dir_str,
-                        "Duração": formatar_segundos(duracao),
-                        "Destino": "-",
-                        "Link": link_gravacao
-                    })
+    for lig in ligacoes:
+        if lig["linha"] not in linhas_selecionadas:
+            continue
 
-            if data.get('meta', {}).get('next_page_link'):
-                page += 1
+        dir_str = "Entrada (In)" if lig["direcao"] == "inbound" else "Saída (Out)"
+        base = {
+            "Data_Timestamp": lig["started_at"],
+            "Linha": lig["linha"],
+            "Telefone": lig["telefone"],
+            "Direção": dir_str,
+            "Duração (conversa)": formatar_segundos(lig["duracao_conversa"]),
+            "Link": lig["link"],
+        }
+
+        if lig["transf_by_email"] in AGENTS_MAP:
+            adm_id = AGENTS_MAP[lig["transf_by_email"]]
+            stats_por_id[adm_id]["transferidas"] += 1
+            stats_por_id[adm_id]["destinos"].append(lig["destino"])
+            stats_por_id[adm_id]["detalhes"].append({**base, "Ação": "🔄 Transferiu", "Destino": lig["destino"]})
+
+        if lig["user_email"] in AGENTS_MAP:
+            adm_id = AGENTS_MAP[lig["user_email"]]
+            stats = stats_por_id[adm_id]
+
+            if lig["direcao"] == "inbound":
+                if lig["atendida"]:
+                    stats["inbound"] += 1
+                    acao_str = "📥 Recebeu"
+                else:
+                    stats["inbound_perdidas"] += 1
+                    acao_str = "📵 Recebida (Não Atendida)"
             else:
-                break
-        except Exception as e:
-            print(f"Erro Aircall: {e}")
-            break
-            
+                stats["outbound"] += 1
+                if lig["atendida"]:
+                    stats["outbound_atendidas"] += 1
+                    acao_str = "📤 Ligou (Atendida)"
+                else:
+                    acao_str = "📤 Ligou (Não Atendida)"
+
+            # Só soma tempo em conversa (ligações não atendidas somam 0)
+            stats["duracao_total"] += lig["duracao_conversa"]
+            stats["detalhes"].append({**base, "Ação": acao_str, "Destino": "-"})
+
     return stats_por_id
 
-if 'dados_relatorio' not in st.session_state:
-    st.session_state['dados_relatorio'] = None
+
+def formatar_data(ts):
+    if ts and ts > 0:
+        return datetime.fromtimestamp(ts, tz=FUSO_BR).strftime("%d/%m/%Y %H:%M:%S")
+    return "Desconhecido"
+
+
+def limpar_emoji(texto):
+    for emoji in ("📥 ", "📤 ", "🔄 ", "📵 "):
+        texto = texto.replace(emoji, "")
+    return texto
+
+
+if "dados_relatorio" not in st.session_state:
+    st.session_state["dados_relatorio"] = None
 
 col1, col2, col3 = st.columns([1, 1, 2])
 with col1:
@@ -172,163 +210,172 @@ with col3:
 st.markdown("---")
 
 if gerar_relatorio:
+    if "AIRCALL_ID" not in st.secrets or "AIRCALL_TOKEN" not in st.secrets:
+        st.error("Credenciais do Aircall não configuradas nos secrets.")
+        st.stop()
+
     ts_start, ts_end = periodo_em_timestamps(data_inicio, data_fim)
-    
+
     with st.spinner("Buscando histórico, durações e analisando direções..."):
-        stats_aircall = buscar_dados_aircall_detalhados(ts_start, ts_end)
-        admins = get_admins_map()
-        
-        st.session_state['dados_relatorio'] = {
-            'stats_aircall': stats_aircall,
-            'admins': admins,
-            'data_inicio': data_inicio,
-            'data_fim': data_fim
+        try:
+            ligacoes = buscar_ligacoes_aircall(
+                ts_start, ts_end, st.secrets["AIRCALL_ID"], st.secrets["AIRCALL_TOKEN"]
+            )
+        except requests.HTTPError as e:
+            st.error(f"A Aircall respondeu com erro ({e.response.status_code}). O relatório não foi gerado para não mostrar dados incompletos.")
+            st.stop()
+        except Exception as e:
+            st.error(f"Não foi possível buscar as ligações da Aircall: {e}")
+            st.stop()
+
+        st.session_state["dados_relatorio"] = {
+            "ligacoes": ligacoes,
+            "admins": get_admins_map(),
+            "data_inicio": data_inicio,
+            "data_fim": data_fim,
         }
 
-if st.session_state['dados_relatorio'] is not None:
-    
-    dados = st.session_state['dados_relatorio']
-    stats_aircall = dados['stats_aircall']
-    admins = dados['admins']
-    data_inicio_mem = dados['data_inicio']
-    data_fim_mem = dados['data_fim']
-    
+if st.session_state["dados_relatorio"] is not None:
+
+    dados = st.session_state["dados_relatorio"]
+    ligacoes = dados["ligacoes"]
+    admins = dados["admins"]
+    data_inicio_mem = dados["data_inicio"]
+    data_fim_mem = dados["data_fim"]
+
+    # Filtro de linha: só linhas em que algum agente da equipe teve ligação
+    linhas_disponiveis = sorted({
+        lig["linha"] for lig in ligacoes
+        if lig["user_email"] in AGENTS_MAP or lig["transf_by_email"] in AGENTS_MAP
+    })
+    linhas_selecionadas = st.multiselect(
+        "Linhas da Aircall",
+        options=linhas_disponiveis,
+        default=linhas_disponiveis,
+        help="Para comparar com um export da Aircall filtrado por linha, deixe marcada só a mesma linha.",
+    )
+
+    stats_aircall = agregar_por_agente(ligacoes, set(linhas_selecionadas))
+
     tabela_dados = []
     lista_detalhes_export = []
-    
+
     geral_inbound = 0
-    geral_outbound_atendidas = 0 
+    geral_inbound_perdidas = 0
+    geral_outbound_atendidas = 0
     geral_transferidas = 0
     geral_duracao = 0
-    
+
     for adm_id, stats in stats_aircall.items():
         # Quem não teve nenhuma ligação no período não aparece (evita linhas zeradas)
         if not stats["detalhes"]:
             continue
         nome = admins.get(adm_id, f"ID {adm_id}")
-        
-        destinos_lista = stats["destinos"]
+
         destinos_formatados = "-"
-        
-        if destinos_lista:
-            contagem_destinos = pd.Series(destinos_lista).value_counts()
-            textos = [f"{dest} ({qtd}x)" for dest, qtd in contagem_destinos.items()]
-            destinos_formatados = ", ".join(textos)
-        
+        if stats["destinos"]:
+            contagem_destinos = pd.Series(stats["destinos"]).value_counts()
+            destinos_formatados = ", ".join(f"{dest} ({qtd}x)" for dest, qtd in contagem_destinos.items())
+
         inb = stats["inbound"]
-        outb_atendidas = stats.get("outbound_atendidas", 0)
+        inb_perdidas = stats["inbound_perdidas"]
+        outb_atendidas = stats["outbound_atendidas"]
         transf = stats["transferidas"]
         duracao_total_agente = stats["duracao_total"]
-        
+
         total_atendidas = inb + outb_atendidas
-        
-        if total_atendidas > 0:
-            tempo_medio = duracao_total_agente / total_atendidas
-        else:
-            tempo_medio = 0
-        
+        tempo_medio = duracao_total_agente / total_atendidas if total_atendidas > 0 else 0
+
         geral_inbound += inb
+        geral_inbound_perdidas += inb_perdidas
         geral_outbound_atendidas += outb_atendidas
         geral_transferidas += transf
         geral_duracao += duracao_total_agente
-            
+
         tabela_dados.append({
             "Agente": nome,
             "📥 Inbound": inb,
+            "📵 Inbound Não Atendidas": inb_perdidas,
             "📤 Outbound (Atendidas)": outb_atendidas,
             "🔄 Transferidas": transf,
-            "⏱️ Tempo Total": formatar_segundos(duracao_total_agente),
+            "⏱️ Tempo em Conversa": formatar_segundos(duracao_total_agente),
             "⏳ Tempo Médio": formatar_segundos(tempo_medio),
-            "🎯 Transferiu para": destinos_formatados
+            "🎯 Transferiu para": destinos_formatados,
         })
-        
+
         for d in stats["detalhes"]:
-            dt_str = "Desconhecido"
-            if d["Data_Timestamp"] > 0:
-                dt_obj = datetime.fromtimestamp(d["Data_Timestamp"], tz=FUSO_BR)
-                dt_str = dt_obj.strftime('%d/%m/%Y %H:%M:%S')
-                
             lista_detalhes_export.append({
                 "Agente": nome,
-                "Data/Hora": dt_str,
+                "Data/Hora": formatar_data(d["Data_Timestamp"]),
+                "Linha": d["Linha"],
                 "Telefone": d["Telefone"],
-                "Ação": d["Ação"].replace("📥 ", "").replace("📤 ", "").replace("🔄 ", ""),
+                "Ação": limpar_emoji(d["Ação"]),
                 "Direção": d["Direção"],
-                "Duração": d["Duração"],
+                "Duração (conversa)": d["Duração (conversa)"],
                 "Destino": d["Destino"],
                 "Link da Gravação": d["Link"],
-                "_ts": d["Data_Timestamp"]  # só para ordenar; removido antes de exportar
+                "_ts": d["Data_Timestamp"],  # só para ordenar; removido antes de exportar
             })
 
     if tabela_dados:
         df_geral = pd.DataFrame(tabela_dados)
+        df_geral = df_geral.sort_values(by=["📤 Outbound (Atendidas)", "📥 Inbound"], ascending=[False, False])
         df_detalhes_geral = pd.DataFrame(lista_detalhes_export)
-        
+
         if not df_detalhes_geral.empty:
             # Ordena pelo timestamp: "Data/Hora" é texto dd/mm/aaaa e ordenaria pelo dia
             df_detalhes_geral = df_detalhes_geral.sort_values(by="_ts", ascending=False).drop(columns=["_ts"])
-        
+
         buffer = io.BytesIO()
-        with pd.ExcelWriter(buffer, engine='xlsxwriter') as writer:
-            df_geral.to_excel(writer, sheet_name='Resumo_Geral', index=False)
+        with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+            df_geral.to_excel(writer, sheet_name="Resumo_Geral", index=False)
             if not df_detalhes_geral.empty:
-                df_detalhes_geral.to_excel(writer, sheet_name='Detalhamento', index=False)
-        
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Inbound (Recebidas)", geral_inbound)
-        c2.metric("Outbound (Atendidas)", geral_outbound_atendidas)
-        c3.metric("Tempo Total em Linha", formatar_segundos(geral_duracao))
-        
+                df_detalhes_geral.to_excel(writer, sheet_name="Detalhamento", index=False)
+
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Inbound (Atendidas)", geral_inbound)
+        c2.metric("Inbound (Não Atendidas)", geral_inbound_perdidas)
+        c3.metric("Outbound (Atendidas)", geral_outbound_atendidas)
+        c4.metric("Tempo Total em Conversa", formatar_segundos(geral_duracao))
+
         geral_total_ligacoes = geral_inbound + geral_outbound_atendidas
         geral_media = geral_duracao / geral_total_ligacoes if geral_total_ligacoes > 0 else 0
-        c4.metric("Tempo Médio da Equipe", formatar_segundos(geral_media))
-        
+        c5.metric("Tempo Médio da Equipe", formatar_segundos(geral_media))
+
         st.download_button(
             label="📥 Baixar Relatório Completo em Excel",
             data=buffer.getvalue(),
             file_name=f"Relatorio_Telefonia_{data_inicio_mem.strftime('%d-%m')}_a_{data_fim_mem.strftime('%d-%m')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        
+
         st.markdown("### 👥 Produtividade por Agente")
-        df_geral = df_geral.sort_values(by=["📤 Outbound (Atendidas)", "📥 Inbound"], ascending=[False, False])
         st.dataframe(df_geral, use_container_width=True, hide_index=True)
-        
+
         st.markdown("---")
         st.subheader("🔎 Detalhamento de Ligações por Agente")
-        
-        for adm_id, stats in stats_aircall.items():
-            total_interacoes = stats["inbound"] + stats.get("outbound_atendidas", 0) + stats["transferidas"]
-            
-            if len(stats["detalhes"]) > 0:
-                nome = admins.get(adm_id, f"ID {adm_id}")
-                
-                with st.expander(f"👤 {nome}"):
-                    detalhes = stats["detalhes"]
-                    
-                    for d in detalhes:
-                        if d["Data_Timestamp"] > 0:
-                            dt_obj = datetime.fromtimestamp(d["Data_Timestamp"], tz=FUSO_BR)
-                            d["Data/Hora"] = dt_obj.strftime('%d/%m/%Y %H:%M:%S')
-                        else:
-                            d["Data/Hora"] = "Desconhecido"
-                    
-                    df_detalhes = pd.DataFrame(detalhes)
-                    df_detalhes = df_detalhes.sort_values(by="Data_Timestamp", ascending=False)
-                    
-                    df_detalhes = df_detalhes.drop(columns=["Data_Timestamp"])
-                    
-                    df_detalhes = df_detalhes[["Data/Hora", "Telefone", "Ação", "Direção", "Duração", "Destino", "Link"]]
-                    
-                    st.dataframe(
-                        df_detalhes,
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "Link": st.column_config.LinkColumn("Gravação", display_text="Ouvir Ligação")
-                        }
-                    )
-        
-    else:
-        st.warning("Nenhuma ligação encontrada para o time neste período.")
 
+        for adm_id, stats in stats_aircall.items():
+            if not stats["detalhes"]:
+                continue
+            nome = admins.get(adm_id, f"ID {adm_id}")
+
+            with st.expander(f"👤 {nome}"):
+                df_detalhes = pd.DataFrame(stats["detalhes"])
+                df_detalhes = df_detalhes.sort_values(by="Data_Timestamp", ascending=False)
+                df_detalhes["Data/Hora"] = df_detalhes["Data_Timestamp"].map(formatar_data)
+                df_detalhes = df_detalhes[
+                    ["Data/Hora", "Linha", "Telefone", "Ação", "Direção", "Duração (conversa)", "Destino", "Link"]
+                ]
+
+                st.dataframe(
+                    df_detalhes,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Link": st.column_config.LinkColumn("Gravação", display_text="Ouvir Ligação")
+                    },
+                )
+
+    else:
+        st.warning("Nenhuma ligação encontrada para o time neste período (ou nas linhas selecionadas).")
