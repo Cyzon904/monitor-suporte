@@ -1196,6 +1196,22 @@ if 'df_final' in st.session_state:
                 outros = df_t[(df_t["Ticket Tecnologia"] == "Sim") & (df_t["Situação do Ticket"] != "Ticket resolvido")]
                 if not outros.empty:
                     st.caption(f"{len(outros)} conversa(s) com ticket de Tecnologia ficaram fora deste resumo (ticket ou conversa ainda em aberto).")
+                    with st.expander(f"👀 Ver as {len(outros)} conversa(s) que ficaram fora do resumo"):
+                        st.caption(
+                            "**Ticket em aberto:** a conversa já foi fechada, mas o ticket de Tecnologia ainda não foi resolvido. "
+                            "**Conversa em aberto:** a conversa ainda não terminou. "
+                            "Nesses casos, o \"Tempo com Tecnologia\" é contado até o fechamento da conversa ou até agora, e ainda pode mudar."
+                        )
+                        outros_view = outros.sort_values("timestamp_real", ascending=True) if "timestamp_real" in outros.columns else outros
+                        cols_outros = ["Data", "Situação do Ticket", "Estado", "Atendente", "Empresa", "Motivo de Contato",
+                                       "Tempo com Tecnologia", "ID do Ticket", "Link"]
+                        cols_outros = [c for c in cols_outros if c in outros_view.columns]
+                        st.dataframe(
+                            outros_view[cols_outros].rename(columns={"Tempo com Tecnologia": "Tempo com Tecnologia (até agora)"}),
+                            use_container_width=True,
+                            hide_index=True,
+                            column_config={"Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir")}
+                        )
                 st.divider()
 
         if col_res in df_t.columns:
