@@ -941,190 +941,199 @@ if 'df_final' in st.session_state:
         st.plotly_chart(px.bar(vol, x='Agente', y='Volume', text='Volume', height=500), use_container_width=True)
 
     if aba_selecionada == "🔀 Cruzamentos":
-        qtd_cross = st.slider("Quantidade de itens no Ranking:", 5, 50, 10, key="slider_cross")
+        st.header("Cruzamentos")
 
-        def plot_stack(df_in, x_col, color_col, title, limit=10, ordem_cor=None):
+        CORES_CRUZ = ["#4C51BF", "#F6AD55", "#38B2AC", "#E53E3E", "#9F7AEA", "#ED64A6", "#48BB78", "#4299E1"]
+        COR_OUTROS = "#CBD5E0"
+
+        def nome_curto(nome):
+            """Mostra só a última parte do motivo ("App > Sincronização > Itens pendentes" -> "Itens pendentes")."""
+            nome = str(nome)
+            return nome.split(">")[-1].strip() if ">" in nome else nome
+
+        def rotulos_curtos(valores):
+            """Nome curto para o eixo; se dois motivos ficarem com o mesmo nome curto, usa o nome completo."""
+            valores = list(valores)
+            curtos = {v: nome_curto(v) for v in valores}
+            repetidos = {c for c in curtos.values() if list(curtos.values()).count(c) > 1}
+            return {v: (v if curtos[v] in repetidos else curtos[v]) for v in valores}
+
+        def plot_stack(df_in, x_col, color_col, title, limit=10, ordem_cor=None, modo="Quantidade", max_cores=6):
             top_n = df_in[x_col].value_counts().head(limit).index.tolist()
-            df_filtered = df_in[df_in[x_col].isin(top_n)]
-            g = df_filtered.groupby([x_col, color_col]).size().reset_index(name='Qtd')
-            g['Total'] = g.groupby(x_col)['Qtd'].transform('sum')
-            g['Pct'] = g.apply(lambda x: f"{(x['Qtd']/x['Total']*100):.0f}%", axis=1)
-            h_dyn = max(600, len(top_n) * 50) 
-            f = px.bar(g, y=x_col, x='Qtd', color=color_col, text='Pct', orientation='h',
-               title=title, height=h_dyn,
-               category_orders={color_col: ordem_cor} if ordem_cor else None)
-            f.update_layout(yaxis={'categoryorder':'total ascending'})
+            d = df_in[df_in[x_col].isin(top_n)].copy()
+            d[color_col] = d[color_col].astype(str)
+
+            # Só as categorias mais comuns ganham cor própria; o resto vira "Outros"
+            if ordem_cor:
+                ordem = [str(c) for c in ordem_cor if str(c) in set(d[color_col])]
+                if len(ordem) > max_cores + 2:
+                    principais = d[color_col].value_counts().head(max_cores).index
+                    ordem = [c for c in ordem if c in principais]
+            else:
+                ordem = d[color_col].value_counts().head(max_cores).index.tolist()
+            d[color_col] = d[color_col].where(d[color_col].isin(ordem), "Outros")
+            if (d[color_col] == "Outros").any():
+                ordem = ordem + ["Outros"]
+
+            g = d.groupby([x_col, color_col]).size().reset_index(name="Qtd")
+            g["Total"] = g.groupby(x_col)["Qtd"].transform("sum")
+            g["Pct"] = g["Qtd"] / g["Total"] * 100
+            g["Rótulo"] = g["Pct"].apply(lambda v: f"{v:.0f}%" if v >= 8 else "")
+            mapa = rotulos_curtos(top_n)
+            g["Eixo"] = g[x_col].map(mapa)
+
+            x_val = "Pct" if modo == "%" else "Qtd"
+            ordem_eixo = [mapa[v] for v in reversed(top_n)]  # maior volume em cima
+            cores = {c: CORES_CRUZ[i % len(CORES_CRUZ)] for i, c in enumerate([c for c in ordem if c != "Outros"])}
+            cores["Outros"] = COR_OUTROS
+
+            f = px.bar(
+                g, y="Eixo", x=x_val, color=color_col, text="Rótulo", orientation="h",
+                title=title, height=max(320, len(top_n) * 35 + 140),
+                category_orders={color_col: ordem, "Eixo": ordem_eixo},
+                color_discrete_map=cores,
+                custom_data=[x_col, color_col, "Qtd", "Pct"],
+            )
+            f.update_traces(
+                textposition="inside", insidetextanchor="middle",
+                hovertemplate="<b>%{customdata[0]}</b><br>%{customdata[1]}: %{customdata[2]} conversa(s) (%{customdata[3]:.0f}%)<extra></extra>",
+            )
+            # Total de conversas no fim de cada barra
+            totais = g.groupby("Eixo")[["Total"]].first().reset_index()
+            for _, r in totais.iterrows():
+                f.add_annotation(x=100 if modo == "%" else r["Total"], y=r["Eixo"], text=f" {int(r['Total'])}",
+                                 showarrow=False, xanchor="left", font=dict(size=12, color="#4A5568"))
+            f.update_layout(
+                legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0, title_text=""),
+                margin=dict(t=90, r=50), yaxis_title="", xaxis_title="% das conversas" if modo == "%" else "Conversas",
+                bargap=0.25,
+            )
+            if modo == "%":
+                f.update_xaxes(range=[0, 108], ticksuffix="%")
             return f
 
-        if "Motivo de Contato" in df.columns and "Status do atendimento" in df.columns:
-            st.plotly_chart(plot_stack(df.dropna(subset=["Motivo de Contato", "Status do atendimento"]), "Motivo de Contato", "Status do atendimento", "1. Status por Motivo", qtd_cross), use_container_width=True)
-        
-        st.divider()
+        # --- Prepara as bases de cada cruzamento ---
+        col_m1, col_m2 = "Motivo de Contato", "Motivo 2 (Se houver)"
+        col_versao, col_tam, col_seg = "Versão do aplicativo", "Tamanho da Empresa", "Segmento da Empresa"
 
-        if "Motivo de Contato" in df.columns and "Tipo de Atendimento" in df.columns:
-            st.plotly_chart(plot_stack(df.dropna(subset=["Motivo de Contato", "Tipo de Atendimento"]), "Motivo de Contato", "Tipo de Atendimento", "2. Tipo por Motivo", qtd_cross), use_container_width=True)
-        
-        st.divider()
-        
+        opcoes = {}
+        if col_m1 in df.columns and "Status do atendimento" in df.columns:
+            opcoes["1. Status por Motivo"] = "status_motivo"
+        if col_m1 in df.columns and "Tipo de Atendimento" in df.columns:
+            opcoes["2. Tipo de atendimento por Motivo"] = "tipo_motivo"
         if "Tipo de Atendimento" in df.columns and "Status do atendimento" in df.columns:
-            st.plotly_chart(plot_stack(df.dropna(subset=["Tipo de Atendimento", "Status do atendimento"]), "Tipo de Atendimento", "Status do atendimento", "3. Status por Tipo de atendimento", qtd_cross), use_container_width=True)
-                
-        st.divider()
-        st.subheader("📱 Cruzamento: Motivos e Versão")
-        
-        col_versao = "Versão do aplicativo"
-        col_m1 = "Motivo de Contato"
-        col_m2 = "Motivo 2 (Se houver)"
-        
+            opcoes["3. Status por Tipo de atendimento"] = "status_tipo"
         if col_versao in df.columns and (col_m1 in df.columns or col_m2 in df.columns):
-            # Mantém apenas as linhas que têm a versão do aplicativo preenchida
-            df_triplo = df.dropna(subset=[col_versao]).copy()
-            
-            if col_m1 not in df_triplo.columns: 
-                df_triplo[col_m1] = pd.NA
-            if col_m2 not in df_triplo.columns: 
-                df_triplo[col_m2] = pd.NA
-                
-            # Exclui apenas as linhas em que os dois motivos estão vazios
-            df_triplo = df_triplo.dropna(subset=[col_m1, col_m2], how='all')
-            
-            if not df_triplo.empty:
-                # Função para juntar os motivos na mesma etiqueta
-                def combinar_motivos(linha):
-                    m1 = str(linha[col_m1]) if pd.notna(linha[col_m1]) else ""
-                    m2 = str(linha[col_m2]) if pd.notna(linha[col_m2]) else ""
-                    
-                    if m1 and m2:
-                        return f"{m1} - {m2}"
-                    elif m1:
-                        return m1
-                    else:
-                        return m2
-                        
-                df_triplo["Motivo Combinado"] = df_triplo.apply(combinar_motivos, axis=1)
-                
-                # Invertemos o eixo principal e a cor para mudar a visão do gráfico
-                figura_barras = plot_stack(
-                    df_triplo, 
-                    x_col="Motivo Combinado", 
-                    color_col=col_versao, 
-                    title="4. Versão do Aplicativo por Motivo", 
-                    limit=qtd_cross
-                )
-                st.plotly_chart(figura_barras, use_container_width=True)
-            else:
-                st.info("Não há conversas no período com a versão do app e pelo menos um motivo preenchido.")
+            opcoes["4. Versão do App por Motivo"] = "versao"
+        if col_tam in df.columns and col_m1 in df.columns:
+            opcoes["5. Tamanho da Empresa por Motivo"] = "tamanho"
+        if col_seg in df.columns and col_m1 in df.columns:
+            opcoes["6. Segmento da Empresa por Motivo"] = "segmento"
+        if col_m1 in df.columns and col_m2 in df.columns:
+            opcoes["🔍 Investigação de Motivos (1 vs 2)"] = "investigacao"
 
-        st.divider()
-        st.subheader("🏢 Cruzamento: Motivos e Tamanho da Empresa")
-        
-        col_tam = "Tamanho da Empresa"
-        if col_tam in df.columns and "Motivo de Contato" in df.columns:
-            df_tam = df.dropna(subset=["Motivo de Contato"])
-            df_tam = df_tam[df_tam[col_tam] != "Sem informação"]
-        
-            if df_tam.empty:
-                st.info("Não há conversas com motivo e tamanho da empresa preenchidos.")
-            else:
-                faixas = ordenar_faixas(df_tam[col_tam].unique())
-        
-                st.plotly_chart(
-                    plot_stack(df_tam, "Motivo de Contato", col_tam,
-                               "5. Tamanho da Empresa por Motivo", qtd_cross, ordem_cor=faixas),
-                    use_container_width=True
-                )
-        
-                # Visão normalizada: % dos contatos de cada faixa que vão para cada motivo
-                top_mot = df_tam["Motivo de Contato"].value_counts().head(qtd_cross).index
-                base = df_tam[df_tam["Motivo de Contato"].isin(top_mot)]
-                tab = pd.crosstab(base["Motivo de Contato"], base[col_tam], normalize="columns") * 100
-                tab = tab.reindex(columns=faixas, fill_value=0)
-        
-                fig_heat = px.imshow(tab, text_auto=".0f", aspect="auto",
-                                     labels=dict(color="% da faixa"),
-                                     title="Peso de cada motivo dentro de cada faixa de tamanho (%)")
-                st.plotly_chart(fig_heat, use_container_width=True)
-        
-                st.caption("Conversas por faixa: " + " | ".join(
-                    f"{f}: {(df_tam[col_tam] == f).sum()}" for f in faixas))
+        if not opcoes:
+            st.info("Não há atributos suficientes neste período para montar os cruzamentos.")
+        else:
+            c1, c2, c3 = st.columns([2, 2, 1])
+            with c1:
+                escolha = st.selectbox("Cruzamento:", list(opcoes.keys()), key="sel_cruz")
+            tipo = opcoes[escolha]
+            if tipo != "investigacao":
+                with c2:
+                    qtd_cross = st.slider("Quantidade de itens:", 5, 50, 10, key="slider_cross")
+                with c3:
+                    modo = st.radio("Mostrar em:", ["Quantidade", "%"], horizontal=True, key="modo_cross",
+                                    help="Em %, todas as barras ficam do mesmo tamanho: bom para comparar a proporção entre itens com volumes diferentes.")
+                st.caption("O número no fim de cada barra é o total de conversas. O % só aparece nas fatias com 8% ou mais; "
+                           "passe o mouse para ver o nome completo e os valores de qualquer fatia. Só as 6 categorias mais comuns "
+                           "ganham cor própria, e as demais aparecem como **Outros**, em cinza.")
 
-        st.divider()
-        st.subheader("🏷️ Cruzamento: Motivos e Segmento da Empresa")
+            if tipo == "status_motivo":
+                st.plotly_chart(plot_stack(df.dropna(subset=[col_m1, "Status do atendimento"]), col_m1, "Status do atendimento",
+                                           escolha, qtd_cross, modo=modo), use_container_width=True)
 
-        col_seg = "Segmento da Empresa"
-        if col_seg in df.columns and "Motivo de Contato" in df.columns:
-            df_seg = df.dropna(subset=["Motivo de Contato"])
-            df_seg = df_seg[df_seg[col_seg] != "Sem informação"]
+            elif tipo == "tipo_motivo":
+                st.plotly_chart(plot_stack(df.dropna(subset=[col_m1, "Tipo de Atendimento"]), col_m1, "Tipo de Atendimento",
+                                           escolha, qtd_cross, modo=modo), use_container_width=True)
 
-            if df_seg.empty:
-                st.info("Não há conversas com motivo e segmento da empresa preenchidos.")
-            else:
-                segmentos = sorted(df_seg[col_seg].astype(str).unique())
-                st.plotly_chart(
-                    plot_stack(df_seg, "Motivo de Contato", col_seg,
-                               "6. Segmento da Empresa por Motivo", qtd_cross, ordem_cor=segmentos),
-                    use_container_width=True
-                )
+            elif tipo == "status_tipo":
+                st.plotly_chart(plot_stack(df.dropna(subset=["Tipo de Atendimento", "Status do atendimento"]), "Tipo de Atendimento",
+                                           "Status do atendimento", escolha, qtd_cross, modo=modo), use_container_width=True)
 
-                top_mot_s = df_seg["Motivo de Contato"].value_counts().head(qtd_cross).index
-                base_s = df_seg[df_seg["Motivo de Contato"].isin(top_mot_s)]
-                tab_s = pd.crosstab(base_s["Motivo de Contato"], base_s[col_seg], normalize="columns") * 100
-                tab_s = tab_s.reindex(columns=segmentos, fill_value=0)
+            elif tipo == "versao":
+                # Cada motivo conta separado: uma conversa com dois motivos entra uma vez em cada um
+                base_v = df.dropna(subset=[col_versao]).copy()
+                partes = []
+                for col in [col_m1, col_m2]:
+                    if col in base_v.columns:
+                        partes.append(base_v[["ID", col_versao, col]].rename(columns={col: "Motivo"}))
+                df_v = pd.concat(partes).dropna(subset=["Motivo"]).drop_duplicates(subset=["ID", "Motivo"])
+                if df_v.empty:
+                    st.info("Não há conversas no período com a versão do app e pelo menos um motivo preenchido.")
+                else:
+                    st.plotly_chart(plot_stack(df_v, "Motivo", col_versao, escolha, qtd_cross, modo=modo), use_container_width=True)
+                    st.caption("Uma conversa com Motivo 1 e Motivo 2 conta uma vez em cada motivo.")
 
-                fig_heat_s = px.imshow(tab_s, text_auto=".0f", aspect="auto",
-                                       labels=dict(color="% do segmento"),
-                                       title="Peso de cada motivo dentro de cada segmento (%)")
-                st.plotly_chart(fig_heat_s, use_container_width=True)
+            elif tipo in ("tamanho", "segmento"):
+                col_attr = col_tam if tipo == "tamanho" else col_seg
+                base_a = df.dropna(subset=[col_m1])
+                base_a = base_a[base_a[col_attr] != "Sem informação"]
+                if base_a.empty:
+                    st.info("Não há conversas com motivo e esse atributo da empresa preenchidos.")
+                else:
+                    ordem_attr = ordenar_faixas(base_a[col_attr].unique()) if tipo == "tamanho" else sorted(base_a[col_attr].astype(str).unique())
+                    st.plotly_chart(plot_stack(base_a, col_m1, col_attr, escolha, qtd_cross, ordem_cor=ordem_attr, modo=modo),
+                                    use_container_width=True)
 
-                st.caption("Conversas por segmento: " + " | ".join(
-                    f"{s}: {(df_seg[col_seg] == s).sum()}" for s in segmentos))
-        
-        st.subheader("🔍 Investigação de Motivos (1 vs 2)")
-        
-        if "Motivo de Contato" in df.columns and "Motivo 2 (Se houver)" in df.columns:
-            # Filtra apenas conversas que têm os dois motivos preenchidos
-            df_mots = df.dropna(subset=["Motivo de Contato", "Motivo 2 (Se houver)"])
-            
-            if not df_mots.empty:
-                c_dir1, c_dir2 = st.columns([1, 2])
-                with c_dir1:
-                    direcao = st.radio("Analisar a partir do:", ["Motivo Principal", "Motivo 2 (Secundário)"])
-                
-                # Define quem é a origem e quem é o destino com base na escolha
-                col_origem = "Motivo de Contato" if "Principal" in direcao else "Motivo 2 (Se houver)"
-                col_destino = "Motivo 2 (Se houver)" if "Principal" in direcao else "Motivo de Contato"
-                
-                with c_dir2:
-                    opcoes_origem = sorted(df_mots[col_origem].unique())
-                    motivo_selecionado = st.selectbox(f"Selecione um {col_origem} para investigar:", opcoes_origem)
-                
-                # Filtra os dados apenas para o motivo escolhido
-                df_foco = df_mots[df_mots[col_origem] == motivo_selecionado]
-                resumo_foco = df_foco[col_destino].value_counts().reset_index()
-                resumo_foco.columns = [col_destino, "Quantidade"]
-                
-                # Calcula a porcentagem para mostrar no gráfico
-                total_foco = resumo_foco["Quantidade"].sum()
-                resumo_foco["Label"] = resumo_foco["Quantidade"].astype(str) + " (" + (resumo_foco["Quantidade"] / total_foco * 100).round(1).astype(str) + "%)"
-                
-                # Ajusta a altura dinamicamente para não ficar espremido
-                h_foco = max(400, len(resumo_foco) * 45)
-                
-                fig_foco = px.bar(
-                    resumo_foco, 
-                    y=col_destino, 
-                    x="Quantidade", 
-                    orientation="h", 
-                    text="Label",
-                    title=f"Quando o {col_origem} é '{motivo_selecionado}', estes são as classificações:",
-                    height=h_foco,
-                    color_discrete_sequence=['#4C51BF'] # Azul profissional, sem arco-íris
-                )
-                fig_foco.update_layout(yaxis={'categoryorder':'total ascending'})
-                st.plotly_chart(fig_foco, use_container_width=True)
-            else:
-                st.info("Não há conversas no período filtrado que tenham os dois motivos preenchidos ao mesmo tempo.")
-                st.divider()
+                    # Visão normalizada: % dos contatos de cada faixa/segmento que vão para cada motivo
+                    top_mot = base_a[col_m1].value_counts().head(qtd_cross).index.tolist()
+                    sub = base_a[base_a[col_m1].isin(top_mot)]
+                    tab = pd.crosstab(sub[col_m1], sub[col_attr], normalize="columns") * 100
+                    tab = tab.reindex(index=top_mot, columns=ordem_attr, fill_value=0)
+                    tab.index = [rotulos_curtos(top_mot)[m] for m in tab.index]
+                    nome_attr = "faixa de tamanho" if tipo == "tamanho" else "segmento"
+                    fig_heat = px.imshow(tab, text_auto=".0f", aspect="auto", color_continuous_scale="Blues",
+                                         labels=dict(color=f"% do {nome_attr}"),
+                                         height=max(320, len(top_mot) * 32 + 140),
+                                         title=f"Peso de cada motivo dentro de cada {nome_attr} (%)")
+                    fig_heat.update_layout(yaxis_title="", xaxis_title="")
+                    st.plotly_chart(fig_heat, use_container_width=True)
+                    st.caption(f"Conversas por {nome_attr}: " + " | ".join(
+                        f"{v}: {(base_a[col_attr].astype(str) == str(v)).sum()}" for v in ordem_attr))
+
+            elif tipo == "investigacao":
+                df_mots = df.dropna(subset=[col_m1, col_m2])
+                if df_mots.empty:
+                    st.info("Não há conversas no período filtrado que tenham os dois motivos preenchidos ao mesmo tempo.")
+                else:
+                    c_dir1, c_dir2 = st.columns([1, 2])
+                    with c_dir1:
+                        direcao = st.radio("Analisar a partir do:", ["Motivo Principal", "Motivo 2 (Secundário)"])
+                    col_origem = col_m1 if "Principal" in direcao else col_m2
+                    col_destino = col_m2 if "Principal" in direcao else col_m1
+                    with c_dir2:
+                        motivo_selecionado = st.selectbox(f"Selecione um {col_origem} para investigar:",
+                                                          sorted(df_mots[col_origem].unique()))
+
+                    resumo_foco = df_mots[df_mots[col_origem] == motivo_selecionado][col_destino].value_counts().reset_index()
+                    resumo_foco.columns = [col_destino, "Quantidade"]
+                    total_foco = resumo_foco["Quantidade"].sum()
+                    resumo_foco["Label"] = resumo_foco["Quantidade"].astype(str) + " (" + (resumo_foco["Quantidade"] / total_foco * 100).round(0).astype(int).astype(str) + "%)"
+                    mapa_f = rotulos_curtos(resumo_foco[col_destino])
+                    resumo_foco["Eixo"] = resumo_foco[col_destino].map(mapa_f)
+
+                    fig_foco = px.bar(
+                        resumo_foco, y="Eixo", x="Quantidade", orientation="h", text="Label",
+                        title=f"Quando o {col_origem} é '{nome_curto(motivo_selecionado)}', o outro motivo é:",
+                        height=max(320, len(resumo_foco) * 35 + 120),
+                        color_discrete_sequence=["#4C51BF"], custom_data=[col_destino],
+                    )
+                    fig_foco.update_traces(textposition="outside", cliponaxis=False,
+                                           hovertemplate="<b>%{customdata[0]}</b><br>%{x} conversa(s)<extra></extra>")
+                    fig_foco.update_layout(yaxis={"categoryorder": "total ascending"}, yaxis_title="", xaxis_title="Conversas",
+                                           margin=dict(r=80))
+                    st.plotly_chart(fig_foco, use_container_width=True)
 
     if aba_selecionada == "🔗 Top Motivos":
         col_m1, col_m2 = "Motivo de Contato", "Motivo 2 (Se houver)"
