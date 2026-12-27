@@ -1146,121 +1146,134 @@ if 'df_final' in st.session_state:
 
     if aba_selecionada == "⏱️ SLA":
         st.header("Análise de Tempo")
-
-        # Qual pedaço do tempo analisar
-        METRICAS_TEMPO = {
-            "⏱️ Tempo do Atendimento (sem a Tecnologia)": "Tempo Atendimento (seg)",
-            "🛠️ Tempo com Tecnologia (ticket aberto)": "Tempo com Tecnologia (seg)",
-            "⏳ Espera após o ticket ser resolvido": "Espera após Ticket (seg)",
-            "🧮 Tempo total da conversa": "Tempo Resolução (seg)",
-        }
-        c_met, c_tic = st.columns([2, 2])
-        with c_met:
-            metrica_sel = st.selectbox("Qual tempo analisar?", list(METRICAS_TEMPO.keys()))
-        with c_tic:
-            filtro_ticket = st.radio(
-                "Conversas:",
-                ["Visão Geral", "Apenas Atendimentos Normais", "Apenas com Ticket de Tecnologia", "Apenas com outros tickets de Backoffice"],
-                horizontal=True
-            )
-        col_res = METRICAS_TEMPO[metrica_sel]
-
         st.caption(
-            "Nas conversas com ticket de backoffice, o tempo total é dividido em três partes: "
-            "**Atendimento** (antes de abrir o ticket e depois de ele voltar), **Tecnologia** (enquanto o ticket de Tecnologia N2 estava aberto) "
-            "e **Espera após o ticket** (do ticket resolvido até a conversa ser fechada, que também faz parte do Atendimento). "
-            "Só os tickets do tipo **Tecnologia N2** entram nessa conta; os outros tipos de backoffice continuam como tempo do Atendimento."
+            "Considera só as **conversas fechadas**. Quando a conversa teve ticket de **Tecnologia N2**, "
+            "o tempo total é dividido em **Atendimento** (com o analista) e **Tecnologia** (enquanto o ticket estava aberto)."
         )
 
-        # Aplica o filtro na base
+        filtro_ticket = st.radio(
+            "Conversas:",
+            ["Todas", "Sem ticket de Tecnologia", "Com ticket de Tecnologia"],
+            horizontal=True
+        )
+
+        # Base: conversas fechadas com tempo de resolução
+        col_total = "Tempo Resolução (seg)"
         df_t = df.copy()
-        if "Ticket Backoffice" in df_t.columns:
-            if filtro_ticket == "Apenas Atendimentos Normais":
-                df_t = df_t[df_t["Ticket Backoffice"] == "Não"]
-            elif filtro_ticket == "Apenas com Ticket de Tecnologia":
+        if "Estado" in df_t.columns:
+            df_t = df_t[df_t["Estado"] == "Fechada"]
+        df_t = df_t.dropna(subset=[col_total])
+        df_t = df_t[df_t["Situação do Ticket"] != "Sem dados do ticket"] if "Situação do Ticket" in df_t.columns else df_t
+
+        if "Ticket Tecnologia" in df_t.columns:
+            if filtro_ticket == "Sem ticket de Tecnologia":
+                df_t = df_t[df_t["Ticket Tecnologia"] == "Não"]
+            elif filtro_ticket == "Com ticket de Tecnologia":
                 df_t = df_t[df_t["Ticket Tecnologia"] == "Sim"]
-            elif filtro_ticket == "Apenas com outros tickets de Backoffice":
-                df_t = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Ticket Tecnologia"] == "Não")]
 
-        # --- Resumo das conversas com ticket: de onde vem o tempo ---
-        if "Ticket Tecnologia" in df.columns and filtro_ticket in ("Visão Geral", "Apenas com Ticket de Tecnologia"):
-            df_tk = df_t[(df_t["Ticket Tecnologia"] == "Sim") & (df_t["Situação do Ticket"] == "Ticket resolvido")]
-            if not df_tk.empty:
-                st.subheader("🛠️ Conversas com ticket de Tecnologia: para onde foi o tempo")
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Com ticket de Tecnologia resolvido", len(df_tk))
-                m2.metric("Média no Atendimento", format_sla_string(df_tk["Tempo Atendimento (seg)"].mean()))
-                m3.metric("Média com Tecnologia", format_sla_string(df_tk["Tempo com Tecnologia (seg)"].mean()))
-                m4.metric("Média de espera após o ticket", format_sla_string(df_tk["Espera após Ticket (seg)"].mean()),
-                          help="Do ticket resolvido até a conversa ser fechada.")
-                outros = df_t[(df_t["Ticket Tecnologia"] == "Sim") & (df_t["Situação do Ticket"] != "Ticket resolvido")]
-                if not outros.empty:
-                    st.caption(f"{len(outros)} conversa(s) com ticket de Tecnologia ficaram fora deste resumo (ticket ou conversa ainda em aberto).")
-                    with st.expander(f"👀 Ver as {len(outros)} conversa(s) que ficaram fora do resumo"):
-                        st.caption(
-                            "**Ticket em aberto:** a conversa já foi fechada, mas o ticket de Tecnologia ainda não foi resolvido. "
-                            "**Conversa em aberto:** a conversa ainda não terminou. "
-                            "Nesses casos, o \"Tempo com Tecnologia\" é contado até o fechamento da conversa ou até agora, e ainda pode mudar."
-                        )
-                        outros_view = outros.sort_values("timestamp_real", ascending=True) if "timestamp_real" in outros.columns else outros
-                        cols_outros = ["Data", "Situação do Ticket", "Estado", "Atendente", "Empresa", "Motivo de Contato",
-                                       "Tempo com Tecnologia", "ID do Ticket", "Link"]
-                        cols_outros = [c for c in cols_outros if c in outros_view.columns]
-                        st.dataframe(
-                            outros_view[cols_outros].rename(columns={"Tempo com Tecnologia": "Tempo com Tecnologia (até agora)"}),
-                            use_container_width=True,
-                            hide_index=True,
-                            column_config={"Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir")}
-                        )
-                st.divider()
+        if df_t.empty:
+            st.warning("Sem conversas fechadas com tempo de resolução para este filtro.")
+        else:
+            # Tempo total = Atendimento + Tecnologia (sem ticket de Tecnologia, a parte da Tecnologia é zero)
+            df_t["_total"] = df_t[col_total]
+            df_t["_tec"] = df_t["Tempo com Tecnologia (seg)"].fillna(0) if "Tempo com Tecnologia (seg)" in df_t.columns else 0
+            df_t["_tec"] = df_t[["_tec", "_total"]].min(axis=1)
+            df_t["_atend"] = df_t["_total"] - df_t["_tec"]
+            df_t["_tem_tec"] = df_t["Ticket Tecnologia"].eq("Sim") if "Ticket Tecnologia" in df_t.columns else False
 
-        if col_res in df_t.columns:
-            df_t = df_t.dropna(subset=[col_res])
-            df_t = df_t[df_t[col_res] > 0] if col_res != "Tempo Atendimento (seg)" else df_t
-            if not df_t.empty:
-                st.subheader("⚡ Velocidade por Agente")
-                tag = df_t.groupby("Atendente")[col_res].mean().reset_index().sort_values(col_res)
-                tag["Label"] = tag[col_res].apply(format_sla_string)
-                f_tag = px.bar(tag, x=col_res, y="Atendente", text="Label", orientation='h', title=f"Média: {metrica_sel}", height=max(500, len(tag)*50))
-                f_tag.update_xaxes(showticklabels=False)
-                st.plotly_chart(f_tag, use_container_width=True)
+            # --- Números gerais ---
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Conversas fechadas", len(df_t))
+            k2.metric("Tempo médio total", format_sla_string(df_t["_total"].mean()))
+            k3.metric("Tempo médio no Atendimento", format_sla_string(df_t["_atend"].mean()))
+            com_tec = df_t[df_t["_tem_tec"]]
+            k4.metric("Tempo médio com Tecnologia", format_sla_string(com_tec["_tec"].mean()) if not com_tec.empty else "-",
+                      help=f"Média só das {len(com_tec)} conversa(s) que tiveram ticket de Tecnologia.")
 
-                st.divider()
+            st.divider()
 
-                st.subheader("🐢 Motivos mais demorados (Média)")
-                qtd_sla = st.slider("Qtd. Motivos:", 5, 50, 10, key="slider_sla")
-
-                if "Motivo de Contato" in df.columns:
-                    t_motivo = df_t.groupby("Motivo de Contato")[col_res].mean().reset_index()
-                    t_motivo = t_motivo.sort_values(col_res, ascending=False).head(qtd_sla)
-                    t_motivo = t_motivo.sort_values(col_res, ascending=True)
-                    t_motivo["Label"] = t_motivo[col_res].apply(format_sla_string)
-                    h_dyn = max(600, len(t_motivo) * 50)
-
-                    fig_tm = px.bar(t_motivo, x=col_res, y="Motivo de Contato", text="Label", orientation='h', height=h_dyn, title=f"Top {qtd_sla} Motivos mais demorados")
-                    fig_tm.update_xaxes(showticklabels=False)
-                    st.plotly_chart(fig_tm, use_container_width=True)
+            # --- Motivos mais demorados ---
+            st.subheader("🐢 Motivos mais demorados para finalizar")
+            if "Motivo de Contato" not in df_t.columns or df_t["Motivo de Contato"].dropna().empty:
+                st.info("Não há conversas com Motivo de Contato preenchido neste filtro.")
             else:
-                st.warning("Sem dados de tempo para esta combinação.")
+                qtd_sla = st.slider("Quantidade de motivos:", 5, 50, 10, key="slider_sla")
+                base_mot = df_t.dropna(subset=["Motivo de Contato"])
 
-        # --- Lista para investigar: conversas que ficaram abertas depois do ticket resolvido ---
-        if "Espera após Ticket (seg)" in df.columns:
-            df_espera = df.dropna(subset=["Espera após Ticket (seg)"])
-            df_espera = df_espera[df_espera["Espera após Ticket (seg)"] > 0]
-            if not df_espera.empty:
-                st.divider()
-                st.subheader("🔎 Conversas que ficaram abertas depois do ticket de Tecnologia resolvido")
-                st.caption("Da maior para a menor espera. Ajuda a achar conversas que poderiam ter sido fechadas antes.")
-                df_espera = df_espera.sort_values("Espera após Ticket (seg)", ascending=False)
-                cols_espera = ["Data", "Atendente", "Motivo de Contato", "Tempo Resolução", "Tempo com Tecnologia",
-                               "Tempo Atendimento", "Espera após Ticket", "ID do Ticket", "Link"]
-                cols_espera = [c for c in cols_espera if c in df_espera.columns]
-                st.dataframe(
-                    df_espera[cols_espera],
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={"Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir")}
+                resumo = base_mot.groupby("Motivo de Contato").agg(
+                    Conversas=("ID", "count"),
+                    Com_Tecnologia=("_tem_tec", "sum"),
+                    Total_medio=("_total", "mean"),
+                    Atend_medio=("_atend", "mean"),
+                    Tec_media_geral=("_tec", "mean"),
+                ).reset_index()
+                # Tempo com Tecnologia só das conversas do motivo que tiveram ticket
+                tec_com_ticket = base_mot[base_mot["_tem_tec"]].groupby("Motivo de Contato")["_tec"].mean()
+                resumo["Tec_media_ticket"] = resumo["Motivo de Contato"].map(tec_com_ticket)
+
+                top = resumo.sort_values("Total_medio", ascending=False).head(qtd_sla)
+
+                # Gráfico: uma barra por motivo, dividida em Atendimento + Tecnologia (médias)
+                graf = top.melt(id_vars=["Motivo de Contato", "Total_medio"],
+                                value_vars=["Atend_medio", "Tec_media_geral"],
+                                var_name="Parte", value_name="Segundos")
+                graf["Parte"] = graf["Parte"].map({"Atend_medio": "Atendimento", "Tec_media_geral": "Tecnologia"})
+                graf["Label"] = graf["Segundos"].apply(lambda v: format_sla_string(v) if v and v > 0 else "")
+                ordem = top.sort_values("Total_medio", ascending=True)["Motivo de Contato"].tolist()
+
+                fig_m = px.bar(
+                    graf, y="Motivo de Contato", x="Segundos", color="Parte", orientation="h", text="Label",
+                    color_discrete_map={"Atendimento": "#4C51BF", "Tecnologia": "#F6AD55"},
+                    category_orders={"Parte": ["Atendimento", "Tecnologia"]},
+                    height=max(450, len(top) * 55),
+                    title=f"Top {len(top)} motivos: tempo médio até finalizar",
                 )
+                fig_m.update_layout(yaxis={"categoryorder": "array", "categoryarray": ordem},
+                                    legend_title_text="", barmode="stack")
+                fig_m.update_xaxes(showticklabels=False, title="")
+                fig_m.update_traces(hovertemplate="%{y}<br>%{fullData.name}: %{text}<extra></extra>")
+                st.plotly_chart(fig_m, use_container_width=True)
+                st.caption("A barra inteira é o tempo médio total do motivo. A parte laranja é a média do tempo com a Tecnologia, "
+                           "considerando todas as conversas do motivo (as sem ticket contam como zero).")
+
+                # Tabela por motivo
+                tabela = top.copy()
+                tabela["Tempo médio total"] = tabela["Total_medio"].apply(format_sla_string)
+                tabela["No Atendimento"] = tabela["Atend_medio"].apply(format_sla_string)
+                tabela["Com Tecnologia (só conversas com ticket)"] = tabela["Tec_media_ticket"].apply(
+                    lambda v: format_sla_string(v) if pd.notna(v) else "-")
+                tabela["Com ticket de Tecnologia"] = tabela.apply(
+                    lambda r: f"{int(r['Com_Tecnologia'])} de {int(r['Conversas'])}", axis=1)
+                st.dataframe(
+                    tabela[["Motivo de Contato", "Conversas", "Com ticket de Tecnologia", "Tempo médio total",
+                            "No Atendimento", "Com Tecnologia (só conversas com ticket)"]],
+                    use_container_width=True, hide_index=True
+                )
+
+                # Conversas de um motivo, para conferir o tempo de cada chamado
+                st.markdown("##### 🔎 Ver as conversas de um motivo")
+                motivo_det = st.selectbox("Motivo:", top["Motivo de Contato"].tolist(), key="sel_motivo_sla")
+                det = base_mot[base_mot["Motivo de Contato"] == motivo_det].sort_values("_total", ascending=False).copy()
+                det["Tempo total"] = det["_total"].apply(format_sla_string)
+                det["No Atendimento"] = det["_atend"].apply(format_sla_string)
+                det["Com Tecnologia"] = det.apply(lambda r: format_sla_string(r["_tec"]) if r["_tem_tec"] else "-", axis=1)
+                cols_det = ["Data", "Atendente", "Empresa", "Tempo total", "No Atendimento", "Com Tecnologia", "ID do Ticket", "Link"]
+                cols_det = [c for c in cols_det if c in det.columns]
+                st.dataframe(det[cols_det], use_container_width=True, hide_index=True,
+                             column_config={"Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir")})
+
+            st.divider()
+
+            # --- Velocidade por analista (só o tempo do Atendimento) ---
+            st.subheader("⚡ Tempo médio no Atendimento por analista")
+            tag = df_t.groupby("Atendente")["_atend"].mean().reset_index().sort_values("_atend")
+            tag["Label"] = tag["_atend"].apply(format_sla_string)
+            f_tag = px.bar(tag, x="_atend", y="Atendente", text="Label", orientation='h',
+                           height=max(450, len(tag) * 50), color_discrete_sequence=["#4C51BF"])
+            f_tag.update_xaxes(showticklabels=False, title="")
+            f_tag.update_yaxes(title="")
+            st.plotly_chart(f_tag, use_container_width=True)
+            st.caption("Desconta o tempo em que a conversa estava com ticket de Tecnologia aberto.")
 
     if aba_selecionada == "📋 Dados":
         with st.form("form_filtros_tabela"):
