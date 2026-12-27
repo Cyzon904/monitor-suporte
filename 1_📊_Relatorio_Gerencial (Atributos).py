@@ -346,6 +346,9 @@ def eh_ticket_interno(c):
 # A busca de tickets precisa da versão 2.10 da API (a mesma do painel do N2)
 HEADERS_TICKETS = {**HEADERS, "Intercom-Version": "2.10"}
 TICKETS_EM_PARALELO = 5
+# Só os tickets deste tipo contam como "Tempo com Tecnologia" (ID 14 = Tecnologia N2, o mesmo do painel do N2).
+# Os outros tipos de backoffice (Financeiro etc.) continuam contando como tempo do Atendimento.
+TIPO_TECNOLOGIA_ID = "14"
 TICKET_VAZIO = None
 
 def ids_tickets_da_conversa(c):
@@ -402,7 +405,8 @@ def get_ticket_tempos(ticket_id):
         "criado_em": t.get('created_at'),
         "resolvido_em": resolvido_em,
         "fonte": fonte,
-        "tipo": (t.get('ticket_type') or {}).get('name', ''),
+        "tipo": (t.get('ticket_type') or {}).get('name', '') or "Sem tipo",
+        "tipo_id": str((t.get('ticket_type') or {}).get('id', '')),
     }
 
 def _ticket_seguro(ticket_id):
@@ -586,14 +590,26 @@ def process_data(conversas, mapping, admin_map):
             if stats.get('last_close_at') and c.get('created_at'):
                 time_close_sec = stats.get('last_close_at') - c.get('created_at')
 
-        # Divide o tempo: Atendimento x Tecnologia x Espera depois do ticket
-        # Sem ticket: todo o tempo de resolução é do Atendimento.
+        # Tipos dos tickets vinculados e quais são de Tecnologia
+        tickets_conv = [tickets_info.get(tid) for tid in lista_tickets]
+        tickets_tec = [t for t in tickets_conv if t and t.get("tipo_id") == TIPO_TECNOLOGIA_ID]
+        tipos_ticket = ", ".join(sorted({t["tipo"] for t in tickets_conv if t})) or ("Sem dados do ticket" if lista_tickets else "-")
+        tem_ticket_tec = "Sim" if tickets_tec else "Não"
+
+        # Divide o tempo: Atendimento x Tecnologia x Espera depois do ticket.
+        # Só os tickets de Tecnologia entram. Sem ticket de Tecnologia, todo o tempo é do Atendimento.
         tempo_tec_sec, tempo_atend_sec, espera_sec = None, time_close_sec, None
-        situacao_ticket = "Sem ticket"
-        if lista_tickets:
+        if not lista_tickets:
+            situacao_ticket = "Sem ticket"
+        elif not any(tickets_conv):
+            situacao_ticket = "Sem dados do ticket"
+            tempo_atend_sec = None  # não deu para ler o ticket: fica fora das médias para não distorcer
+        elif not tickets_tec:
+            situacao_ticket = "Sem ticket de Tecnologia"
+        else:
             fim_conv = c['created_at'] + time_close_sec if (time_close_sec and estado_raw == 'closed') else None
             tempo_tec_sec, tempo_atend_sec, espera_sec, situacao_ticket = dividir_tempo_conversa(
-                c['created_at'], fim_conv, [tickets_info.get(tid) for tid in lista_tickets], agora
+                c['created_at'], fim_conv, tickets_tec, agora
             )
 
         # Montagem da linha
@@ -629,7 +645,9 @@ def process_data(conversas, mapping, admin_map):
             "CSAT Nota": (c.get('conversation_rating') or {}).get('rating'),
             "CSAT Comentario": (c.get('conversation_rating') or {}).get('remark'),
             "Ticket Backoffice": tem_ticket,
-            "ID do Ticket": id_do_ticket
+            "ID do Ticket": id_do_ticket,
+            "Tipos de Ticket": tipos_ticket,
+            "Ticket Tecnologia": tem_ticket_tec,
         }
         
         # O script original varre os atributos e traduz os nomes
@@ -681,7 +699,7 @@ def gerar_excel_multias(df, colunas_selecionadas):
             "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?",
             "Empresas Vinculadas (porte)", "Estado", "Tempo Resposta", "Tempo Resolução",
             "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket",
-            "Ticket Backoffice", "ID do Ticket", "Situação do Ticket", "CSAT Nota",
+            "Ticket Backoffice", "ID do Ticket", "Tipos de Ticket", "Ticket Tecnologia", "Situação do Ticket", "CSAT Nota",
             "CSAT Comentario", "Link"
         ]
         
@@ -776,7 +794,7 @@ if 'df_final' in st.session_state:
     sugestao = ["Tipo de Atendimento", COL_EXPANSAO, "Motivo de Contato", "Motivo 2 (Se houver)", "Status do atendimento", "Versão do aplicativo", "Motivo da trava (sincronização)", "Mesclada"]
     
     padrao = [c for c in sugestao if c in todas_colunas]
-    ignorar = ["ID", "timestamp_real", "Data", "Link", "Atendente", "CSAT Nota", "CSAT Comentario", "Tempo Resposta (seg)", "Tempo Resolução (seg)", "Tempo Resposta", "Tempo Resolução",
+    ignorar = ["Tipos de Ticket", "Ticket Tecnologia", "Situação do Ticket", "ID", "timestamp_real", "Data", "Link", "Atendente", "CSAT Nota", "CSAT Comentario", "Tempo Resposta (seg)", "Tempo Resolução (seg)", "Tempo Resposta", "Tempo Resolução",
                "Tempo Atendimento (seg)", "Tempo com Tecnologia (seg)", "Espera após Ticket (seg)", "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket"]
     
     cols_usuario = st.multiselect("Atributos para análise:", [c for c in todas_colunas if c not in ignorar], default=padrao)
@@ -1142,15 +1160,16 @@ if 'df_final' in st.session_state:
         with c_tic:
             filtro_ticket = st.radio(
                 "Conversas:",
-                ["Visão Geral", "Apenas Atendimentos Normais", "Apenas Conversas com Ticket"],
+                ["Visão Geral", "Apenas Atendimentos Normais", "Apenas com Ticket de Tecnologia", "Apenas com outros tickets de Backoffice"],
                 horizontal=True
             )
         col_res = METRICAS_TEMPO[metrica_sel]
 
         st.caption(
             "Nas conversas com ticket de backoffice, o tempo total é dividido em três partes: "
-            "**Atendimento** (antes de abrir o ticket e depois de ele voltar), **Tecnologia** (enquanto o ticket estava aberto) "
-            "e **Espera após o ticket** (do ticket resolvido até a conversa ser fechada, que também faz parte do Atendimento)."
+            "**Atendimento** (antes de abrir o ticket e depois de ele voltar), **Tecnologia** (enquanto o ticket de Tecnologia N2 estava aberto) "
+            "e **Espera após o ticket** (do ticket resolvido até a conversa ser fechada, que também faz parte do Atendimento). "
+            "Só os tickets do tipo **Tecnologia N2** entram nessa conta; os outros tipos de backoffice continuam como tempo do Atendimento."
         )
 
         # Aplica o filtro na base
@@ -1158,23 +1177,25 @@ if 'df_final' in st.session_state:
         if "Ticket Backoffice" in df_t.columns:
             if filtro_ticket == "Apenas Atendimentos Normais":
                 df_t = df_t[df_t["Ticket Backoffice"] == "Não"]
-            elif filtro_ticket == "Apenas Conversas com Ticket":
-                df_t = df_t[df_t["Ticket Backoffice"] == "Sim"]
+            elif filtro_ticket == "Apenas com Ticket de Tecnologia":
+                df_t = df_t[df_t["Ticket Tecnologia"] == "Sim"]
+            elif filtro_ticket == "Apenas com outros tickets de Backoffice":
+                df_t = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Ticket Tecnologia"] == "Não")]
 
         # --- Resumo das conversas com ticket: de onde vem o tempo ---
-        if "Ticket Backoffice" in df.columns and filtro_ticket != "Apenas Atendimentos Normais":
-            df_tk = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Situação do Ticket"] == "Ticket resolvido")]
+        if "Ticket Tecnologia" in df.columns and filtro_ticket in ("Visão Geral", "Apenas com Ticket de Tecnologia"):
+            df_tk = df_t[(df_t["Ticket Tecnologia"] == "Sim") & (df_t["Situação do Ticket"] == "Ticket resolvido")]
             if not df_tk.empty:
-                st.subheader("🎫 Conversas com ticket: para onde foi o tempo")
+                st.subheader("🛠️ Conversas com ticket de Tecnologia: para onde foi o tempo")
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Conversas com ticket resolvido", len(df_tk))
+                m1.metric("Com ticket de Tecnologia resolvido", len(df_tk))
                 m2.metric("Média no Atendimento", format_sla_string(df_tk["Tempo Atendimento (seg)"].mean()))
                 m3.metric("Média com Tecnologia", format_sla_string(df_tk["Tempo com Tecnologia (seg)"].mean()))
                 m4.metric("Média de espera após o ticket", format_sla_string(df_tk["Espera após Ticket (seg)"].mean()),
                           help="Do ticket resolvido até a conversa ser fechada.")
-                outros = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Situação do Ticket"] != "Ticket resolvido")]
+                outros = df_t[(df_t["Ticket Tecnologia"] == "Sim") & (df_t["Situação do Ticket"] != "Ticket resolvido")]
                 if not outros.empty:
-                    st.caption(f"{len(outros)} conversa(s) com ticket ficaram fora deste resumo (ticket ou conversa ainda em aberto, ou sem dados do ticket).")
+                    st.caption(f"{len(outros)} conversa(s) com ticket de Tecnologia ficaram fora deste resumo (ticket ou conversa ainda em aberto).")
                 st.divider()
 
         if col_res in df_t.columns:
@@ -1212,7 +1233,7 @@ if 'df_final' in st.session_state:
             df_espera = df_espera[df_espera["Espera após Ticket (seg)"] > 0]
             if not df_espera.empty:
                 st.divider()
-                st.subheader("🔎 Conversas que ficaram abertas depois do ticket resolvido")
+                st.subheader("🔎 Conversas que ficaram abertas depois do ticket de Tecnologia resolvido")
                 st.caption("Da maior para a menor espera. Ajuda a achar conversas que poderiam ter sido fechadas antes.")
                 df_espera = df_espera.sort_values("Espera após Ticket (seg)", ascending=False)
                 cols_espera = ["Data", "Atendente", "Motivo de Contato", "Tempo Resolução", "Tempo com Tecnologia",
@@ -1292,13 +1313,19 @@ if 'df_final' in st.session_state:
             with c_varias:
                 sel_varias = st.multiselect("🏢 Várias empresas?", ["Sim", "Não"])
 
-            c_role, c_member = st.columns(2)
+            c_role, c_member, c_tec, c_tipo = st.columns(4)
             with c_role:
                 roles_unicos = sorted(df["Tipo de Contato"].astype(str).unique()) if "Tipo de Contato" in df.columns else []
                 sel_role = st.multiselect("🙋 Tipo de Contato (user/lead):", roles_unicos)
             with c_member:
                 members_unicos = sorted(df["Papel do Usuário"].astype(str).unique()) if "Papel do Usuário" in df.columns else []
                 sel_member = st.multiselect("🔑 Papel do Usuário (admin/member...):", members_unicos)
+            with c_tec:
+                sel_tec = st.multiselect("🛠️ Ticket de Tecnologia?", ["Sim", "Não"])
+            with c_tipo:
+                tipos_tk = sorted({t.strip() for v in df.get("Tipos de Ticket", pd.Series(dtype=str)).dropna().astype(str)
+                                   for t in v.split(",") if t.strip() and t.strip() != "-"})
+                sel_tipo_tk = st.multiselect("🎫 Tipo de Ticket:", tipos_tk)
 
             aplicar = st.form_submit_button("Aplicar Filtros")
     
@@ -1347,6 +1374,13 @@ if 'df_final' in st.session_state:
         if sel_member:
             df_view = df_view[df_view["Papel do Usuário"].astype(str).isin(sel_member)]
 
+        if sel_tec and "Ticket Tecnologia" in df_view.columns:
+            df_view = df_view[df_view["Ticket Tecnologia"].isin(sel_tec)]
+
+        if sel_tipo_tk and "Tipos de Ticket" in df_view.columns:
+            df_view = df_view[df_view["Tipos de Ticket"].astype(str).apply(
+                lambda v: any(t.strip() in sel_tipo_tk for t in v.split(",")))]
+
         c_resumo, c_botao = st.columns([4, 1])
         
         with c_resumo:
@@ -1356,7 +1390,7 @@ if 'df_final' in st.session_state:
             excel = gerar_excel_multias(df_view, cols_usuario)
             st.download_button("📥 Baixar Excel", data=excel, file_name="relatorio_filtrado.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
         
-        cols_display = ["ID", "Data", "Estado", "Equipe", "Atendente", "E-mail", "Tipo de Contato", "Papel do Usuário", "Empresa", "Tamanho da Empresa", "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?", "Empresas Vinculadas (porte)", "Link", "Tempo Resolução", "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket", "Ticket Backoffice", "ID do Ticket", "Situação do Ticket"] + cols_usuario
+        cols_display = ["ID", "Data", "Estado", "Equipe", "Atendente", "E-mail", "Tipo de Contato", "Papel do Usuário", "Empresa", "Tamanho da Empresa", "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?", "Empresas Vinculadas (porte)", "Link", "Tempo Resolução", "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket", "Ticket Backoffice", "ID do Ticket", "Tipos de Ticket", "Ticket Tecnologia", "Situação do Ticket"] + cols_usuario
         cols_existentes = [c for c in cols_display if c in df_view.columns]
         
         # Exibe a tabela filtrada
@@ -1419,4 +1453,3 @@ if 'df_final' in st.session_state:
                     st.success(f"Análise concluída para o ticket #{ticket_id_input}")
                     with st.expander("Ver Resultado da Análise", expanded=True):
                         st.info(resposta)
-
