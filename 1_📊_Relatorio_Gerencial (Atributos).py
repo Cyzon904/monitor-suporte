@@ -164,7 +164,7 @@ class FalhaTemporariaAPI(Exception):
 
 _sessao_http = threading.local()
 
-def _get_intercom(url, tentativas=4):
+def _get_intercom(url, tentativas=4, headers=None):
     """
     GET no Intercom com espera automática quando a API responde 429 (limite de requisições).
     Devolve o JSON, ou None se o registro não existe (404).
@@ -175,7 +175,7 @@ def _get_intercom(url, tentativas=4):
         sessao = _sessao_http.s = requests.Session()
     for tentativa in range(tentativas):
         try:
-            r = sessao.get(url, headers=HEADERS, timeout=15)
+            r = sessao.get(url, headers=headers or HEADERS, timeout=15)
         except requests.RequestException as e:
             if tentativa == tentativas - 1:
                 raise FalhaTemporariaAPI(str(e))
@@ -340,12 +340,162 @@ def eh_ticket_interno(c):
         return (c.get('source') or {}).get('delivered_as') == 'admin_initiated'
     return False
 
+# ==========================================
+# TEMPO DOS TICKETS DE BACKOFFICE (separar o tempo do Atendimento do tempo com Tecnologia)
+# ==========================================
+# A busca de tickets precisa da versão 2.10 da API (a mesma do painel do N2)
+HEADERS_TICKETS = {**HEADERS, "Intercom-Version": "2.10"}
+TICKETS_EM_PARALELO = 5
+TICKET_VAZIO = None
+
+def ids_tickets_da_conversa(c):
+    """IDs dos tickets vinculados à conversa (linked_objects e tickets)."""
+    ids = []
+    for obj in (c.get('linked_objects') or {}).get('data', []):
+        if obj.get('type') == 'ticket' and obj.get('id'):
+            ids.append(str(obj['id']))
+    for tkt in (c.get('tickets') or []):
+        if isinstance(tkt, dict) and tkt.get('id') and str(tkt['id']) not in ids:
+            ids.append(str(tkt['id']))
+    return ids
+
+def _categoria_estado(estado):
+    """O estado do ticket pode vir como texto ('resolved') ou como objeto ({'category': 'resolved', ...})."""
+    if isinstance(estado, dict):
+        estado = estado.get('category') or estado.get('internal_label') or ''
+    return str(estado or '').strip().lower()
+
+def quando_ticket_resolveu(t):
+    """
+    Momento em que o ticket foi resolvido pela última vez.
+    1) Lê o histórico de mudanças de estado do ticket: guarda a última vez que ele virou "resolved".
+       Se depois disso ele foi reaberto (voltou para outro estado), a resolução anterior não vale.
+    2) Se o histórico não tiver a mudança, mas o ticket está fechado, usa a última atualização.
+    3) Ticket ainda aberto: None.
+    Devolve (timestamp ou None, fonte).
+    """
+    resolvido_em = None
+    partes = sorted((t.get('ticket_parts') or {}).get('ticket_parts', []), key=lambda p: p.get('created_at') or 0)
+    for p in partes:
+        # Só as partes que mudam o estado do ticket (comentários e notas não contam)
+        eh_mudanca = 'ticket_state' in str(p.get('part_type', '')) or p.get('previous_ticket_state') is not None
+        if not eh_mudanca:
+            continue
+        if _categoria_estado(p.get('ticket_state')) == 'resolved':
+            resolvido_em = p.get('created_at')
+        else:
+            resolvido_em = None  # foi reaberto (ou ainda não resolveu)
+    if resolvido_em:
+        return resolvido_em, "Histórico do ticket"
+    if t.get('open') is False or _categoria_estado(t.get('ticket_state')) == 'resolved':
+        return t.get('updated_at'), "Última atualização"
+    return None, "Em aberto"
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_ticket_tempos(ticket_id):
+    """Datas de abertura e resolução de um ticket. Guardado por 1 hora (tickets abertos mudam)."""
+    t = _get_intercom(f"https://api.intercom.io/tickets/{ticket_id}", headers=HEADERS_TICKETS)
+    if not t:
+        return TICKET_VAZIO
+    resolvido_em, fonte = quando_ticket_resolveu(t)
+    return {
+        "criado_em": t.get('created_at'),
+        "resolvido_em": resolvido_em,
+        "fonte": fonte,
+        "tipo": (t.get('ticket_type') or {}).get('name', ''),
+    }
+
+def _ticket_seguro(ticket_id):
+    try:
+        return get_ticket_tempos(ticket_id)
+    except FalhaTemporariaAPI:
+        return TICKET_VAZIO
+
+def buscar_tickets_em_paralelo(ticket_ids):
+    """Busca os tickets vinculados (só das conversas que têm ticket). Devolve {ticket_id: tempos}."""
+    ids = [tid for tid in dict.fromkeys(ticket_ids) if tid]
+    resultados = {}
+    if not ids:
+        return resultados
+
+    ctx = get_script_run_ctx() if get_script_run_ctx else None
+    def preparar_thread():
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+
+    progresso = st.empty()
+    with ThreadPoolExecutor(max_workers=TICKETS_EM_PARALELO, initializer=preparar_thread) as executor:
+        futuros = {executor.submit(_ticket_seguro, tid): tid for tid in ids}
+        for feitos, futuro in enumerate(as_completed(futuros), start=1):
+            resultados[futuros[futuro]] = futuro.result()
+            if feitos % 10 == 0 or feitos == len(ids):
+                progresso.caption(f"🎫 Carregando tickets de backoffice... {feitos} de {len(ids)}")
+    progresso.empty()
+    return resultados
+
+def dividir_tempo_conversa(inicio_conv, fim_conv, tickets, agora):
+    """
+    Divide o tempo da conversa em:
+    - Tempo com Tecnologia: período em que havia ticket de backoffice aberto (tickets que se
+      sobrepõem contam uma vez só);
+    - Tempo do Atendimento: o resto do tempo total (antes de abrir o ticket e depois de ele voltar);
+    - Espera após o Ticket: do último ticket resolvido até o fechamento da conversa.
+    Tudo é recortado dentro do período da conversa. Ticket ainda aberto conta até o fim da conversa
+    (ou até agora, se a conversa também estiver aberta).
+    Devolve (tempo_tecnologia, tempo_atendimento, espera_apos_ticket, situacao). Em segundos.
+    """
+    fim_ref = fim_conv or agora
+    intervalos = []
+    ultima_resolucao = None
+    algum_aberto = False
+    for t in tickets:
+        if not t or not t.get("criado_em"):
+            continue
+        ini = max(t["criado_em"], inicio_conv)
+        if t.get("resolvido_em"):
+            fim = min(t["resolvido_em"], fim_ref)
+            ultima_resolucao = max(ultima_resolucao or 0, t["resolvido_em"])
+        else:
+            fim = fim_ref
+            algum_aberto = True
+        if fim > ini:
+            intervalos.append((ini, fim))
+
+    if not intervalos:
+        return None, None, None, "Sem dados do ticket"
+
+    # Junta os períodos que se sobrepõem (dois tickets abertos ao mesmo tempo contam uma vez)
+    intervalos.sort()
+    unidos = [list(intervalos[0])]
+    for ini, fim in intervalos[1:]:
+        if ini <= unidos[-1][1]:
+            unidos[-1][1] = max(unidos[-1][1], fim)
+        else:
+            unidos.append([ini, fim])
+    tempo_tec = sum(fim - ini for ini, fim in unidos)
+
+    if not fim_conv:
+        return tempo_tec, None, None, "Conversa em aberto"
+
+    total = fim_conv - inicio_conv
+    tempo_atend = max(total - tempo_tec, 0)
+    espera = None
+    if not algum_aberto and ultima_resolucao and fim_conv > ultima_resolucao:
+        espera = fim_conv - ultima_resolucao
+    situacao = "Ticket em aberto" if algum_aberto else "Ticket resolvido"
+    return tempo_tec, tempo_atend, espera, situacao
+
 def process_data(conversas, mapping, admin_map):
     rows = []
     # Busca todos os contatos de uma vez, em paralelo, antes de montar as linhas
     contatos = buscar_contatos_em_paralelo(
         contact_id_da_conversa(c) for c in conversas if not eh_ticket_interno(c)
     )
+    # Busca os tickets vinculados (só das conversas que têm ticket) para separar os tempos
+    tickets_info = buscar_tickets_em_paralelo(
+        tid for c in conversas if not eh_ticket_interno(c) for tid in ids_tickets_da_conversa(c)
+    )
+    agora = int(time.time())
     for c in conversas:
         if eh_ticket_interno(c):
             continue
@@ -423,24 +573,9 @@ def process_data(conversas, mapping, admin_map):
         else:
             fonte_porte = "Sem informação"
 
-        # NOVA REGRA: Verifica se existe ticket de backoffice atrelado e pega o ID
-        tem_ticket = "Não"
-        lista_tickets = []
-        
-        objetos_vinculados = c.get('linked_objects', {}).get('data', [])
-        for obj in objetos_vinculados:
-            if obj.get('type') == 'ticket':
-                tem_ticket = "Sim"
-                if obj.get('id'):
-                    lista_tickets.append(str(obj.get('id')))
-                
-        if c.get('tickets'):
-            tem_ticket = "Sim"
-            for tkt in c.get('tickets'):
-                if isinstance(tkt, dict) and tkt.get('id'):
-                    if str(tkt.get('id')) not in lista_tickets:
-                        lista_tickets.append(str(tkt.get('id')))
-                        
+        # Verifica se existe ticket de backoffice atrelado e pega o ID
+        lista_tickets = ids_tickets_da_conversa(c)
+        tem_ticket = "Sim" if (lista_tickets or c.get('tickets')) else "Não"
         id_do_ticket = ", ".join(lista_tickets) if lista_tickets else "-"
 
         # Estatísticas de tempo
@@ -450,6 +585,16 @@ def process_data(conversas, mapping, admin_map):
         if not time_close_sec:
             if stats.get('last_close_at') and c.get('created_at'):
                 time_close_sec = stats.get('last_close_at') - c.get('created_at')
+
+        # Divide o tempo: Atendimento x Tecnologia x Espera depois do ticket
+        # Sem ticket: todo o tempo de resolução é do Atendimento.
+        tempo_tec_sec, tempo_atend_sec, espera_sec = None, time_close_sec, None
+        situacao_ticket = "Sem ticket"
+        if lista_tickets:
+            fim_conv = c['created_at'] + time_close_sec if (time_close_sec and estado_raw == 'closed') else None
+            tempo_tec_sec, tempo_atend_sec, espera_sec, situacao_ticket = dividir_tempo_conversa(
+                c['created_at'], fim_conv, [tickets_info.get(tid) for tid in lista_tickets], agora
+            )
 
         # Montagem da linha
         row = {
@@ -474,6 +619,13 @@ def process_data(conversas, mapping, admin_map):
             "Tempo Resolução (seg)": time_close_sec,
             "Tempo Resposta": format_sla_string(time_reply_sec),
             "Tempo Resolução": format_sla_string(time_close_sec),
+            "Tempo Atendimento (seg)": tempo_atend_sec,
+            "Tempo com Tecnologia (seg)": tempo_tec_sec,
+            "Espera após Ticket (seg)": espera_sec,
+            "Tempo Atendimento": format_sla_string(tempo_atend_sec),
+            "Tempo com Tecnologia": format_sla_string(tempo_tec_sec),
+            "Espera após Ticket": format_sla_string(espera_sec),
+            "Situação do Ticket": situacao_ticket,
             "CSAT Nota": (c.get('conversation_rating') or {}).get('rating'),
             "CSAT Comentario": (c.get('conversation_rating') or {}).get('remark'),
             "Ticket Backoffice": tem_ticket,
@@ -527,8 +679,9 @@ def gerar_excel_multias(df, colunas_selecionadas):
             "ID", "Data", "Equipe", "Atendente", "E-mail", "Tipo de Contato", "Papel do Usuário",
             "Empresa", "Tamanho da Empresa",
             "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?",
-            "Empresas Vinculadas (porte)", "Estado", "Tempo Resposta", "Tempo Resolução", 
-            "Ticket Backoffice", "ID do Ticket", "CSAT Nota", 
+            "Empresas Vinculadas (porte)", "Estado", "Tempo Resposta", "Tempo Resolução",
+            "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket",
+            "Ticket Backoffice", "ID do Ticket", "Situação do Ticket", "CSAT Nota",
             "CSAT Comentario", "Link"
         ]
         
@@ -623,7 +776,8 @@ if 'df_final' in st.session_state:
     sugestao = ["Tipo de Atendimento", COL_EXPANSAO, "Motivo de Contato", "Motivo 2 (Se houver)", "Status do atendimento", "Versão do aplicativo", "Motivo da trava (sincronização)", "Mesclada"]
     
     padrao = [c for c in sugestao if c in todas_colunas]
-    ignorar = ["ID", "timestamp_real", "Data", "Link", "Atendente", "CSAT Nota", "CSAT Comentario", "Tempo Resposta (seg)", "Tempo Resolução (seg)", "Tempo Resposta", "Tempo Resolução"]
+    ignorar = ["ID", "timestamp_real", "Data", "Link", "Atendente", "CSAT Nota", "CSAT Comentario", "Tempo Resposta (seg)", "Tempo Resolução (seg)", "Tempo Resposta", "Tempo Resolução",
+               "Tempo Atendimento (seg)", "Tempo com Tecnologia (seg)", "Espera após Ticket (seg)", "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket"]
     
     cols_usuario = st.multiselect("Atributos para análise:", [c for c in todas_colunas if c not in ignorar], default=padrao)
 
@@ -645,7 +799,8 @@ if 'df_final' in st.session_state:
     total_conv = len(df)
     preenchidos = df["Motivo de Contato"].notna().sum() if "Motivo de Contato" in df.columns else 0
     resolvidos = df[df["Status do atendimento"] == "Resolvido"].shape[0] if "Status do atendimento" in df.columns else 0
-    tempo_med = df["Tempo Resolução (seg)"].mean() if "Tempo Resolução (seg)" in df.columns else 0
+    # Tempo Médio = só o tempo do Atendimento (desconta o período em que havia ticket aberto com Tecnologia)
+    tempo_med = df["Tempo Atendimento (seg)"].mean() if "Tempo Atendimento (seg)" in df.columns else 0
     
     top_motivo = "N/A"
     if "Motivo de Contato" in df.columns:
@@ -655,7 +810,8 @@ if 'df_final' in st.session_state:
     k1.metric("Total Conversas", total_conv)
     k2.metric("Classificados", preenchidos)
     k3.metric("Resolvidos", resolvidos)
-    k4.metric("Tempo Médio", format_sla_string(tempo_med))
+    k4.metric("Tempo Médio (Atendimento)", format_sla_string(tempo_med),
+              help="Tempo médio de resolução sem o período em que a conversa estava com ticket aberto para a Tecnologia.")
     k5.metric("Top Motivo", top_motivo)
 
     st.divider()
@@ -663,7 +819,7 @@ if 'df_final' in st.session_state:
     # Menu de Navegação à prova de falhas
     aba_selecionada = st.radio(
         "Navegação", 
-        ["📊 Distribuição", "👥 Equipe & Performance", "🔀 Cruzamentos", "🔗 Top Motivos", "⭐ CSAT / DSAT", "⏱️ SLA", "📋 Dados"],
+        ["📊 Distribuição", "👥 Equipe & Performance", "🔀 Cruzamentos", "🔗 Top Motivos", "⏱️ SLA", "📋 Dados"],
         horizontal=True,
         label_visibility="collapsed"
     )
@@ -842,8 +998,6 @@ if 'df_final' in st.session_state:
                 st.info("Não há conversas no período com a versão do app e pelo menos um motivo preenchido.")
 
         st.divider()
-
-        st.divider()
         st.subheader("🏢 Cruzamento: Motivos e Tamanho da Empresa")
         
         col_tam = "Tamanho da Empresa"
@@ -972,183 +1126,33 @@ if 'df_final' in st.session_state:
             with st.expander("Ver lista completa"):
                 st.dataframe(rank, use_container_width=True)
 
-    if aba_selecionada == "⭐ CSAT / DSAT":
-        if "CSAT Nota" not in df.columns:
-             st.warning("Sem dados.")
-        else:
-            df_csat = df.dropna(subset=["CSAT Nota"]).copy()
-            if df_csat.empty:
-                st.info("Sem avaliações.")
-            else:
-                k1, k2 = st.columns(2)
-                k1.metric("Média Geral CSAT", f"{df_csat['CSAT Nota'].mean():.2f}/5.0")
-                k2.metric("Total de Avaliações", len(df_csat))
-                
-                st.divider()
-                
-                # Classifica as notas em grupos
-                def classificar_nota(nota):
-                    if nota >= 4: return "Positiva (4-5)"
-                    elif nota == 3: return "Neutra (3)"
-                    else: return "Negativa (1-2)"
-                    
-                df_csat["Tipo de Avaliação"] = df_csat["CSAT Nota"].apply(classificar_nota)
-                
-                # --- NOVO GRÁFICO GERAL EM ROSCA ---
-                st.subheader("Visão Geral das Notas")
-                resumo_geral = df_csat["Tipo de Avaliação"].value_counts().reset_index()
-                resumo_geral.columns = ["Tipo", "Quantidade"]
-                
-                cores = {
-                    "Positiva (4-5)": "#28a745", 
-                    "Neutra (3)": "#ffc107",     
-                    "Negativa (1-2)": "#dc3545"  
-                }
-
-                fig_pizza = px.pie(
-                    resumo_geral, 
-                    values="Quantidade", 
-                    names="Tipo", 
-                    color="Tipo",
-                    color_discrete_map=cores,
-                    hole=0.4,
-                    height=350
-                )
-                st.plotly_chart(fig_pizza, use_container_width=True)
-                
-                st.divider()
-                
-                if "Motivo de Contato" in df_csat.columns:
-                    c_conf1, c_conf2 = st.columns([2, 1])
-                    with c_conf1:
-                        visao_csat = st.selectbox(
-                            "O que queres focar agora?", 
-                            [
-                                "🚨 Foco em DSAT: Motivos com mais avaliações NEGATIVAS", 
-                                "⚠️ Foco em Neutras: Motivos com mais avaliações NEUTRAS",
-                                "⭐ Foco em CSAT: Motivos com mais avaliações POSITIVAS",
-                                "📊 Visão Geral: Motivos com maior volume total"
-                            ]
-                        )
-                    with c_conf2:
-                        qtd_csat = st.slider("Qtd. Motivos no Gráfico:", 5, 50, 10, key="slider_csat_qtd")
-
-                    csat_group = df_csat.groupby(["Motivo de Contato", "Tipo de Avaliação"]).size().reset_index(name='Quantidade')
-                    total_por_motivo = csat_group.groupby("Motivo de Contato")['Quantidade'].sum().reset_index(name='Total')
-                    
-                    if "NEGATIVAS" in visao_csat:
-                        filtro = csat_group[csat_group["Tipo de Avaliação"] == "Negativa (1-2)"]
-                        top_motivos = filtro.sort_values("Quantidade", ascending=False).head(qtd_csat)["Motivo de Contato"].tolist()
-                    elif "NEUTRAS" in visao_csat:
-                        filtro = csat_group[csat_group["Tipo de Avaliação"] == "Neutra (3)"]
-                        top_motivos = filtro.sort_values("Quantidade", ascending=False).head(qtd_csat)["Motivo de Contato"].tolist()
-                    elif "POSITIVAS" in visao_csat:
-                        filtro = csat_group[csat_group["Tipo de Avaliação"] == "Positiva (4-5)"]
-                        top_motivos = filtro.sort_values("Quantidade", ascending=False).head(qtd_csat)["Motivo de Contato"].tolist()
-                    else:
-                        top_motivos = total_por_motivo.sort_values("Total", ascending=False).head(qtd_csat)["Motivo de Contato"].tolist()
-                    
-                    df_grafico = csat_group[csat_group["Motivo de Contato"].isin(top_motivos)]
-                    
-                    if "NEGATIVAS" in visao_csat:
-                        ordem = df_grafico[df_grafico["Tipo de Avaliação"] == "Negativa (1-2)"].sort_values("Quantidade", ascending=True)["Motivo de Contato"].tolist()
-                    elif "NEUTRAS" in visao_csat:
-                        ordem = df_grafico[df_grafico["Tipo de Avaliação"] == "Neutra (3)"].sort_values("Quantidade", ascending=True)["Motivo de Contato"].tolist()
-                    elif "POSITIVAS" in visao_csat:
-                        ordem = df_grafico[df_grafico["Tipo de Avaliação"] == "Positiva (4-5)"].sort_values("Quantidade", ascending=True)["Motivo de Contato"].tolist()
-                    else:
-                        ordem = total_por_motivo[total_por_motivo["Motivo de Contato"].isin(top_motivos)].sort_values("Total", ascending=True)["Motivo de Contato"].tolist()
-                    
-                    para_adicionar = [m for m in top_motivos if m not in ordem]
-                    ordem = para_adicionar + ordem
-                    
-                    h_c = max(400, len(ordem) * 50)
-                    
-                    fig = px.bar(
-                        df_grafico,
-                        y="Motivo de Contato",
-                        x="Quantidade",
-                        color="Tipo de Avaliação",
-                        orientation="h",
-                        color_discrete_map=cores,
-                        title=f"Distribuição Real de Notas (Top {qtd_csat})",
-                        height=h_c,
-                        text="Quantidade"
-                    )
-                    
-                    fig.update_layout(yaxis={'categoryorder':'array', 'categoryarray': ordem})
-                    st.plotly_chart(fig, use_container_width=True)
-                    
-                    st.divider()
-                    
-                    st.subheader("📋 Detalhamento por Motivo")
-                    tabela_csat = df_csat.groupby("Motivo de Contato").agg(
-                        Total_Avaliacoes=('CSAT Nota', 'count'),
-                        Notas_Positivas=('CSAT Nota', lambda x: (x >= 4).sum()),
-                        Notas_Neutras=('CSAT Nota', lambda x: (x == 3).sum()),
-                        Notas_Negativas=('CSAT Nota', lambda x: (x <= 2).sum()),
-                    ).reset_index()
-                    
-                    tabela_csat["% Positivas"] = (tabela_csat["Notas_Positivas"] / tabela_csat["Total_Avaliacoes"] * 100).round(1).astype(str) + "%"
-                    tabela_csat["% Neutras"] = (tabela_csat["Notas_Neutras"] / tabela_csat["Total_Avaliacoes"] * 100).round(1).astype(str) + "%"
-                    tabela_csat["% Negativas"] = (tabela_csat["Notas_Negativas"] / tabela_csat["Total_Avaliacoes"] * 100).round(1).astype(str) + "%"
-                    
-                    tabela_csat = tabela_csat[["Motivo de Contato", "Total_Avaliacoes", "Notas_Positivas", "% Positivas", "Notas_Neutras", "% Neutras", "Notas_Negativas", "% Negativas"]]
-                    
-                    tabela_csat = tabela_csat.sort_values("Total_Avaliacoes", ascending=False)
-                    st.dataframe(tabela_csat, use_container_width=True, hide_index=True)
-                    
-                    st.divider()
-
-                    # --- NOVA SEÇÃO: LEITURA DE COMENTÁRIOS ---
-                    st.subheader("💬 Comentários dos Clientes")
-                    
-                    df_comentarios = df_csat.dropna(subset=["CSAT Comentario"]).copy()
-                    
-                    if df_comentarios.empty:
-                        st.info("Nenhum cliente deixou comentário em texto neste período.")
-                    else:
-                        filtro_nota = st.selectbox(
-                            "Filtrar comentários por tipo:", 
-                            ["Apenas Negativos (1 e 2)", "Apenas Neutros (3)", "Apenas Positivos (4 e 5)", "Mostrar Todos"]
-                        )
-                        
-                        if "Negativos" in filtro_nota:
-                            df_comentarios = df_comentarios[df_comentarios["CSAT Nota"] <= 2]
-                        elif "Neutros" in filtro_nota:
-                            df_comentarios = df_comentarios[df_comentarios["CSAT Nota"] == 3]
-                        elif "Positivos" in filtro_nota:
-                            df_comentarios = df_comentarios[df_comentarios["CSAT Nota"] >= 4]
-                            
-                        if df_comentarios.empty:
-                            st.warning("Nenhum comentário encontrado com este filtro.")
-                        else:
-                            cols_comentarios = ["Data", "Atendente", "Motivo de Contato", "CSAT Nota", "CSAT Comentario", "Link"]
-                            cols_disp_comentarios = [c for c in cols_comentarios if c in df_comentarios.columns]
-                            
-                            # Ordena pelo timestamp: a coluna "Data" é texto dd/mm/aaaa e ordenaria pelo dia, não pela data
-                            col_ordem = "timestamp_real" if "timestamp_real" in df_comentarios.columns else "Data"
-                            df_comentarios = df_comentarios.sort_values(by=col_ordem, ascending=False)
-                            
-                            st.dataframe(
-                                df_comentarios[cols_disp_comentarios],
-                                use_container_width=True,
-                                hide_index=True,
-                                column_config={
-                                    "Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir"),
-                                    "CSAT Comentario": st.column_config.TextColumn("Texto da Avaliação", width="large")
-                                }
-                            )
-
     if aba_selecionada == "⏱️ SLA":
         st.header("Análise de Tempo")
-        # Novo seletor visual para a equipe
-        filtro_ticket = st.radio(
-            "Visualizar tempo de resolução de:",
-            ["Apenas Atendimentos Normais", "Apenas Conversas com Ticket", "Visão Geral"],
-            horizontal=True
+
+        # Qual pedaço do tempo analisar
+        METRICAS_TEMPO = {
+            "⏱️ Tempo do Atendimento (sem a Tecnologia)": "Tempo Atendimento (seg)",
+            "🛠️ Tempo com Tecnologia (ticket aberto)": "Tempo com Tecnologia (seg)",
+            "⏳ Espera após o ticket ser resolvido": "Espera após Ticket (seg)",
+            "🧮 Tempo total da conversa": "Tempo Resolução (seg)",
+        }
+        c_met, c_tic = st.columns([2, 2])
+        with c_met:
+            metrica_sel = st.selectbox("Qual tempo analisar?", list(METRICAS_TEMPO.keys()))
+        with c_tic:
+            filtro_ticket = st.radio(
+                "Conversas:",
+                ["Visão Geral", "Apenas Atendimentos Normais", "Apenas Conversas com Ticket"],
+                horizontal=True
+            )
+        col_res = METRICAS_TEMPO[metrica_sel]
+
+        st.caption(
+            "Nas conversas com ticket de backoffice, o tempo total é dividido em três partes: "
+            "**Atendimento** (antes de abrir o ticket e depois de ele voltar), **Tecnologia** (enquanto o ticket estava aberto) "
+            "e **Espera após o ticket** (do ticket resolvido até a conversa ser fechada, que também faz parte do Atendimento)."
         )
-        
+
         # Aplica o filtro na base
         df_t = df.copy()
         if "Ticket Backoffice" in df_t.columns:
@@ -1157,33 +1161,69 @@ if 'df_final' in st.session_state:
             elif filtro_ticket == "Apenas Conversas com Ticket":
                 df_t = df_t[df_t["Ticket Backoffice"] == "Sim"]
 
-        col_res = "Tempo Resolução (seg)"
+        # --- Resumo das conversas com ticket: de onde vem o tempo ---
+        if "Ticket Backoffice" in df.columns and filtro_ticket != "Apenas Atendimentos Normais":
+            df_tk = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Situação do Ticket"] == "Ticket resolvido")]
+            if not df_tk.empty:
+                st.subheader("🎫 Conversas com ticket: para onde foi o tempo")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Conversas com ticket resolvido", len(df_tk))
+                m2.metric("Média no Atendimento", format_sla_string(df_tk["Tempo Atendimento (seg)"].mean()))
+                m3.metric("Média com Tecnologia", format_sla_string(df_tk["Tempo com Tecnologia (seg)"].mean()))
+                m4.metric("Média de espera após o ticket", format_sla_string(df_tk["Espera após Ticket (seg)"].mean()),
+                          help="Do ticket resolvido até a conversa ser fechada.")
+                outros = df_t[(df_t["Ticket Backoffice"] == "Sim") & (df_t["Situação do Ticket"] != "Ticket resolvido")]
+                if not outros.empty:
+                    st.caption(f"{len(outros)} conversa(s) com ticket ficaram fora deste resumo (ticket ou conversa ainda em aberto, ou sem dados do ticket).")
+                st.divider()
+
         if col_res in df_t.columns:
             df_t = df_t.dropna(subset=[col_res])
+            df_t = df_t[df_t[col_res] > 0] if col_res != "Tempo Atendimento (seg)" else df_t
             if not df_t.empty:
                 st.subheader("⚡ Velocidade por Agente")
                 tag = df_t.groupby("Atendente")[col_res].mean().reset_index().sort_values(col_res)
                 tag["Label"] = tag[col_res].apply(format_sla_string)
-                f_tag = px.bar(tag, x=col_res, y="Atendente", text="Label", orientation='h', title="Média de Tempo)", height=max(500, len(tag)*50))
+                f_tag = px.bar(tag, x=col_res, y="Atendente", text="Label", orientation='h', title=f"Média: {metrica_sel}", height=max(500, len(tag)*50))
                 f_tag.update_xaxes(showticklabels=False)
                 st.plotly_chart(f_tag, use_container_width=True)
-                
+
                 st.divider()
-                
-                st.subheader("🐢 Motivos mais demorados (Média de Resolução)")
+
+                st.subheader("🐢 Motivos mais demorados (Média)")
                 qtd_sla = st.slider("Qtd. Motivos:", 5, 50, 10, key="slider_sla")
-                
+
                 if "Motivo de Contato" in df.columns:
                     t_motivo = df_t.groupby("Motivo de Contato")[col_res].mean().reset_index()
                     t_motivo = t_motivo.sort_values(col_res, ascending=False).head(qtd_sla)
                     t_motivo = t_motivo.sort_values(col_res, ascending=True)
                     t_motivo["Label"] = t_motivo[col_res].apply(format_sla_string)
                     h_dyn = max(600, len(t_motivo) * 50)
-                    
+
                     fig_tm = px.bar(t_motivo, x=col_res, y="Motivo de Contato", text="Label", orientation='h', height=h_dyn, title=f"Top {qtd_sla} Motivos mais demorados")
                     fig_tm.update_xaxes(showticklabels=False)
                     st.plotly_chart(fig_tm, use_container_width=True)
-            else: st.warning("Sem dados de tempo.")
+            else:
+                st.warning("Sem dados de tempo para esta combinação.")
+
+        # --- Lista para investigar: conversas que ficaram abertas depois do ticket resolvido ---
+        if "Espera após Ticket (seg)" in df.columns:
+            df_espera = df.dropna(subset=["Espera após Ticket (seg)"])
+            df_espera = df_espera[df_espera["Espera após Ticket (seg)"] > 0]
+            if not df_espera.empty:
+                st.divider()
+                st.subheader("🔎 Conversas que ficaram abertas depois do ticket resolvido")
+                st.caption("Da maior para a menor espera. Ajuda a achar conversas que poderiam ter sido fechadas antes.")
+                df_espera = df_espera.sort_values("Espera após Ticket (seg)", ascending=False)
+                cols_espera = ["Data", "Atendente", "Motivo de Contato", "Tempo Resolução", "Tempo com Tecnologia",
+                               "Tempo Atendimento", "Espera após Ticket", "ID do Ticket", "Link"]
+                cols_espera = [c for c in cols_espera if c in df_espera.columns]
+                st.dataframe(
+                    df_espera[cols_espera],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={"Link": st.column_config.LinkColumn("Link", display_text="🔗 Abrir")}
+                )
 
     if aba_selecionada == "📋 Dados":
         with st.form("form_filtros_tabela"):
@@ -1316,7 +1356,7 @@ if 'df_final' in st.session_state:
             excel = gerar_excel_multias(df_view, cols_usuario)
             st.download_button("📥 Baixar Excel", data=excel, file_name="relatorio_filtrado.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
         
-        cols_display = ["ID", "Data", "Estado", "Equipe", "Atendente", "E-mail", "Tipo de Contato", "Papel do Usuário", "Empresa", "Tamanho da Empresa", "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?", "Empresas Vinculadas (porte)", "Link", "Tempo Resolução", "Ticket Backoffice", "ID do Ticket"] + cols_usuario
+        cols_display = ["ID", "Data", "Estado", "Equipe", "Atendente", "E-mail", "Tipo de Contato", "Papel do Usuário", "Empresa", "Tamanho da Empresa", "Segmento da Empresa", "Fonte Porte/Segmento", "Várias Empresas?", "Empresas Vinculadas (porte)", "Link", "Tempo Resolução", "Tempo Atendimento", "Tempo com Tecnologia", "Espera após Ticket", "Ticket Backoffice", "ID do Ticket", "Situação do Ticket"] + cols_usuario
         cols_existentes = [c for c in cols_display if c in df_view.columns]
         
         # Exibe a tabela filtrada
